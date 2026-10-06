@@ -719,6 +719,17 @@ def main(argv=None, namespace: dict | None = None) -> int:
     p.add_argument('--max-agent-calls', type=int, default=6,
                    help='the ceiling on agent calls for one project '
                         '(default: 6)')
+    p.add_argument('--out-root', default=None,
+                   help='where to admit the project, instead of the repo'
+                        "'s own `benchmark/`.  Must be DISJOINT from it, so "
+                        'the two are separate namespaces and neither CSV '
+                        'overwrites the other.  A consumer that keeps the '
+                        'corpora outside this repo points this at its own '
+                        'root.')
+    p.add_argument('--number', type=int, default=None,
+                   help='the admission number (default: the next free one '
+                        'under the out-root).  Pin it so a corpus keeps a '
+                        'stable folder name across re-admissions.')
     args = p.parse_args(argv)
     args.prepare_ops = []
     if args.prepare:
@@ -726,12 +737,27 @@ def main(argv=None, namespace: dict | None = None) -> int:
 
     agent = _make_agent(args)
 
+    # `--out-root` rebinds the two globals the mechanical half keys its
+    # output off.  Absent, NOTHING changes: `M['BENCH']` is still the repo's
+    # own `benchmark/`, byte for byte.
+    if args.out_root:
+        root = Path(args.out_root).expanduser().resolve()
+        default = Path(M['REPO']) / 'benchmark'
+        if (root == default or default in root.parents
+                or root in default.parents):
+            print(f'REFUSED: --out-root {root} must be disjoint from '
+                  f'{default}; two corpora roots that overlap would let one'
+                  f"'s CSV overwrite the other's", file=sys.stderr)
+            return 2
+        M['BENCH'] = root
+        M['BENCH_CSV'] = root / 'benchmark.csv'
+
     if args.readmit:
         return _readmit(M, args, agent)
 
     src_name = args.name or Path(args.source.rstrip('/')).stem
     src_name = src_name[:-4] if src_name.endswith('.git') else src_name
-    n = M['next_number'](M['BENCH'])
+    n = args.number if args.number is not None else M['next_number'](M['BENCH'])
     dest = M['BENCH'] / f'{n:03d}-{src_name}'
     print(f'admitting #{n:03d} {src_name} -> {dest}')
 
@@ -797,6 +823,12 @@ def _readmit(M: dict, args, agent) -> int:
               f'not begin with an admission number (001-…).  Pass the '
               f'folder, e.g. benchmark/009-<name>.', file=sys.stderr)
         return 2
+    # The row this re-prove writes belongs to the root the FOLDER lives
+    # under.  Authoritative for any root, and a no-op for the default:
+    # when `dest.parent` IS `<repo>/benchmark`, this rebinds the globals
+    # to exactly what they already were.
+    M['BENCH'] = dest.parent.resolve()
+    M['BENCH_CSV'] = M['BENCH'] / 'benchmark.csv'
     src = M['_inner_source'](dest)
     number = int(dest.name[:3])
     if not src.is_dir():

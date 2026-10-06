@@ -183,6 +183,7 @@ def _mirror(source: Path, dest: Path) -> None:
 
 def self_check(protocol: Protocol, *, tree: Path | str,
                reference_tree: Path | str, work_root: Path | str,
+               corpus: Path | str | None = None,
                jobs: int = 8) -> CheckReport:
     """Rebuild *protocol* from scratch and compare it to the real build.
 
@@ -232,7 +233,7 @@ def self_check(protocol: Protocol, *, tree: Path | str,
                          products=len(protocol.products))
     # No extra declarations: a pure replay of the protocol needs no include
     # directory and no extra link — the protocol records what the build does.
-    flat_cmake(protocol, tree=scratch)
+    flat_cmake(protocol, tree=scratch, corpus=corpus)
 
     build = work / 'build'
     build.mkdir(parents=True, exist_ok=True)

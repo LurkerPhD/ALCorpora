@@ -50,12 +50,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Sequence
 
-#: The ``${TREE}`` placeholder and its expand/escape machinery live in
-#: ``src.tree_anchor``: layer 1 (the transpiler's compile-database reader)
-#: needs them without a protocol, so they are defined down there and
-#: re-exported here for this module's consumers.
-from alcorpora.tree_anchor import (TREE, ProtocolError, capture_tree,  # noqa: F401
-                             check_tree_invariant, escape_tree, expand_tree)
+#: The ``${TREE}``/``${CORPUS}`` placeholders and their expand/escape machinery
+#: live in ``alcorpora.tree_anchor``: layer 1 (the transpiler's
+#: compile-database reader) needs them without a protocol, so they are defined
+#: down there and re-exported here for this module's consumers.
+from alcorpora.tree_anchor import (TREE, CORPUS,  # noqa: F401
+                             PLACEHOLDERS, ProtocolError, capture_tree,
+                             check_tree_invariant, escape_corpus, escape_roots,
+                             escape_tree, expand_tree)
 
 #: The one protocol version this code reads.  A file from another version is
 #: refused rather than coerced: the format is the contract between the

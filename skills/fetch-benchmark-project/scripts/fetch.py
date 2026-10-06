@@ -460,7 +460,15 @@ def prove_legal(dest: Path, src: Path, build: Path, number: int,
 
     work = dest / '.work'
     try:
-        proto, report = extract_and_prove(build, tree_root=src, work_root=work)
+        # `corpus_folder=dest` is what `${CORPUS}` denotes: the numbered
+        # folder the protocol is written beside, so the paths the build only
+        # READS -- a shipped source, and a validation suite sitting NEXT TO
+        # the checkout -- are spelled against it rather than left absolute.
+        # `project_root=src` is the checkout itself, still needed for
+        # `.gitmodules`/`own_roots`.
+        proto, report = extract_and_prove(build, tree_root=src,
+                                          work_root=work, project_root=src,
+                                          corpus_folder=dest)
     except ExtractionError as exc:
         return Proof(False, 'A',
                      '§A failed (the protocol does not replay the project):\n'
@@ -481,7 +489,8 @@ def prove_legal(dest: Path, src: Path, build: Path, number: int,
     # having written nothing, and every case reports "no output" against a
     # project that in fact works.
     data = capture_verification(proto, build, src, project_root=src,
-                                declaration=declaration, facts=facts)
+                                declaration=declaration, facts=facts,
+                                corpus_folder=dest)
     data['protocol'] = 'protocol.json'
     plan = VerificationPlan.from_json(data)
     lang = _language(proto)
@@ -499,7 +508,11 @@ def prove_legal(dest: Path, src: Path, build: Path, number: int,
         from alcorpora.verify import cli as cli_mod
         from alcorpora.verify import reference, suite
         cfg = {'target_dir': str(dest), 'tree_root': str(src),
-               'protocol': str(dest / 'protocol.json'), '_config_dir': dest}
+               'protocol': str(dest / 'protocol.json'), '_config_dir': dest,
+               # What `${CORPUS}` means for this run: the checkout the plan
+               # and protocol sit beside.  Without it a plan's staging would
+               # name a shipped file at the machine that captured it.
+               'corpus_root': str(dest)}
         # The reference run is a RUN like any other — of the project's own
         # build — so its roots are resolved the same way `cli` resolves them
         # for a plan run.  Left to `plan_env`'s default the target would be
@@ -533,6 +546,7 @@ def prove_legal(dest: Path, src: Path, build: Path, number: int,
                   f'runs; declared as `drop` rules')
 
     rc, out = _run_plan(cli, [str(dest), '--tree', str(src),
+                              '--corpus', str(dest),
                               '--origin', str(origin)])
     if rc != 0:
         # WHAT failed travels with the verdict.  Measured: a §B failure was
@@ -552,7 +566,12 @@ def prove_legal(dest: Path, src: Path, build: Path, number: int,
     proto.save(flat / 'protocol.json')
     shutil.copy2(dest / 'verification_plan.json',
                  flat / 'verification_plan.json')
+    # `--corpus src`, NOT `flat`: the replay's own tree is what `${TREE}`
+    # means, but the shipped files the plan names are the CORPUS's and the
+    # replay never had them -- the report's whole point is that it reads them
+    # from the checkout the protocol sits beside.
     rc, out = _run_plan(cli, [str(flat), '--tree', str(flat),
+                              '--corpus', str(dest),
                               '--origin', str(origin)])
     if rc != 0:
         return Proof(False, 'B-flat',

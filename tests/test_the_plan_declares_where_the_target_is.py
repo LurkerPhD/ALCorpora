@@ -77,3 +77,24 @@ def test_a_product_plan_without_candidates_still_resolves(tmp_path):
 def test_dirs_must_be_bindings_not_literal_paths(tmp_path):
     plan = _plan('product', 'demo', ('/usr/local/bin',))
     assert any('target.dirs[0]' in p for p in plan.problems())
+
+
+def test_the_cli_resolves_the_tree_through_the_plans_candidates(tmp_path):
+    """`bench_cli._target` resolves a tree target via the plan's `dirs`.
+
+    The CLI is the entry point a flow calls, so the resolution has to be
+    reachable from there too — and the candidate list is the plan's, which is
+    what lets the same plan run against a build whose registry sits under
+    `build/` (CMake's own out-of-source layout) or under a flow's own
+    subdirectory.
+    """
+    from alcorpora.verify import cli as bench_cli
+
+    for layout in ('build', 'curr/build'):
+        (tmp_path / layout).mkdir(parents=True, exist_ok=True)
+        (tmp_path / layout / 'CTestTestfile.cmake').write_text('x')
+        plan = _plan('tree', '', ('{tree}/build', '{tree}/curr/build',
+                                  '{tree}'))
+        got = bench_cli._target(plan, tmp_path, None)
+        assert got == tmp_path / layout, got
+        (tmp_path / layout / 'CTestTestfile.cmake').unlink()

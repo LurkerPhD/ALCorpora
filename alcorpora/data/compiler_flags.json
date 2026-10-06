@@ -185,5 +185,11 @@
       "gcc",
       "clang"
     ]
+  },
+  "runtime_libs": {
+    "comment": "Family -> the runtime library a FORTRAN driver carries on every link, or absent for a family that carries none. Read when a link is driven by a different driver than the recorded one (see flat_cmake._link_driver_and_runtime): a Fortran unit may call a compiler BUILT-IN (`SECOND`, `ETIME`) that no object defines, and in a MIXED build those units are still Fortran while the executable's own units are C++. Measured on Reference-LAPACK: `xblat1d` is a Fortran `dblat1` linked against `libblas.a`, whose 6780 remaining Fortran units reference libgfortran, so a `g++` link must still carry `-lgfortran`. A C++ family is ABSENT rather than empty: a corpus linked by one genuinely never had a Fortran runtime, and handing it one would add a dependency it never had.",
+    "gfortran": "-lgfortran",
+    "ifort": "-lifcore",
+    "flang": "-lflang_rt.runtime"
   }
 }

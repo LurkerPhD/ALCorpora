@@ -16,7 +16,8 @@ protocols — a build protocol that replays it and a verification protocol that
 says when a run of it was right — which ALForce consumes to drive its own
 iterative development. ALForce is the transpiler; this repo does the half it
 cannot do for itself: prove a **real project** builds with its own toolchain
-and verifies green. *(The two repos are not wired together yet.)*
+and verifies green. *(ALForce carries this repo as a git submodule and imports
+its `alcorpora` package; the wiring is the two protocols.)*
 
 Turn **any project** into two artifacts, each **self-verified at the exit**:
 

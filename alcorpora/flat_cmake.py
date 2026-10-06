@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,24 +72,37 @@ def object_name_for(stem: str, language: str) -> str:
 
 
 def flat_cmake(protocol: Protocol, *, tree: str | Path,
+               corpus: str | Path | None = None,
                extra_includes: Sequence[str] = (),
-               extra_links: Sequence[str] = (),
+               cxx_driver: str = '',
                name: str = 'CMakeLists.txt') -> str:
     """Write the flat CMakeLists that replays *protocol*; return its path.
 
     **Self-contained on purpose.**  This module knows nothing about any
     project: it takes a protocol and produces a build.
 
-    *extra_includes* and *extra_links* are the CALLER's declarations — an
-    include directory a converted source needs, a library to put on a
-    product's link line.  They are empty by default: a pure replay of a
-    protocol needs neither, and anything a specific toolchain wants is the
+    *extra_includes* is the CALLER's declaration — an include directory a
+    converted source needs.  It is empty by default: a pure replay of a
+    protocol needs none, and anything a specific toolchain wants is the
     caller's to add.  A path guessed here would be right by coincidence and
     wrong in a way that surfaces as a missing header deep in a build.
+
+    *cxx_driver* is the CALLER's declaration of the C++ driver a converted
+    unit is compiled by.  It is empty by default — a pure replay compiles no
+    C++ and so links with the recorded driver — and the caller that flips
+    units (`scripts_v2`) passes its driver table's target.  A converted unit
+    puts the C++ runtime on a link line the capture drove with a Fortran
+    driver, and this is the only honest source for the replacement name: the
+    protocol records the SOURCE driver, never the target.
+
+    A library a product links is NOT a parameter: the product's recorded
+    ``command`` IS its link line and is replayed verbatim, so a library the
+    build used is already in it.
     """
     tree_s = str(tree)
-    text = _render(protocol, select(protocol), tree_s,
-                   list(extra_includes), list(extra_links))
+    corpus_s = str(corpus) if corpus is not None else None
+    text = _render(protocol, select(protocol), tree_s, list(extra_includes),
+                   corpus=corpus_s, cxx_driver=cxx_driver)
     out = Path(tree) / name
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding='utf-8')
@@ -99,24 +113,30 @@ def flat_cmake(protocol: Protocol, *, tree: str | Path,
     for e in protocol.compilation:
         by_stem.setdefault(e.stem, []).append(e)
     for prod in protocol.products:
-        cwd = _expand(prod.directory, tree) if prod.directory else tree
+        cwd = _expand(prod.directory, tree, corpus) if prod.directory else tree
         for rsp in prod.rspfiles:
-            rsp_path = Path(_expand(rsp, tree))
+            rsp_path = Path(_expand(rsp, tree, corpus))
             if not str(rsp_path).startswith(os.sep):
                 # Relative to the DIRECTORY THE COMMAND RUNS IN, exactly as
                 # the `@<path>` operand in it is.
                 rsp_path = Path(cwd) / rsp_path
             rsp_path.parent.mkdir(parents=True, exist_ok=True)
-            entries = [_unit_output(o, tree)
+            entries = [_unit_output(o, tree, corpus)
                        for stem in prod.stems for o in by_stem.get(stem, ())]
             rsp_path.write_text('\n'.join(entries) + '\n', encoding='utf-8')
     return str(out)
 
 
 def _render(protocol: Protocol, selection: Selection, tree: str,
-            extra_includes: list[str], extra_links: list[str]) -> str:
+            extra_includes: list[str], *, corpus: str | None = None,
+            cxx_driver: str = '') -> str:
     lines: list[str] = [_HEADER, '']
     has_fortran = _has_fortran(selection)
+    #: The driver a CONVERTED unit's product links with, read once.  Empty for
+    #: a pure replay, where no unit is converted and the recorded link command
+    #: is left exactly as the build ran it.
+    link_driver = cxx_driver if any(
+        (e.language or 'fortran') == 'cpp' for e in selection.entries) else ''
     if not has_fortran:
         lines.append('project(replay LANGUAGES C CXX)')
     else:
@@ -170,7 +190,7 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     # the command that produces it; emitting that command back is what makes
     # a replay possible at all, and leaving it out is a build that dies on
     # one missing file among thousands.
-    generated = _generated_rules(protocol, tree)
+    generated = _generated_rules(protocol, tree, corpus)
     if generated:
         lines.append('# Sources this build must generate before compiling.')
         for out, command, depends in generated:
@@ -211,15 +231,24 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     by_stem: dict[str, list[CompileEntry]] = {}
     for e in selection.entries:
         by_stem.setdefault(e.stem, []).append(e)
+    #: Every directory a replayed command RUNS in.  CMake turns a custom
+    #: command's WORKING_DIRECTORY into a `cd` evaluated BEFORE the command's
+    #: own `make_directory` can run, so an absent working directory fails the
+    #: edge before it starts.  A make build runs its commands in the corpus's
+    #: OWN subdirectories (``source/mds``), which a replay does not otherwise
+    #: create — its sources are named absolutely from the checkout.  Created
+    #: at configure time below.
+    work_dirs: set[str] = set()
     for e in sorted(selection.entries, key=lambda x: (x.stem, x.language)):
         stem = e.stem
-        cwd = _expand(e.directory, tree)
-        out = _unit_output(e, tree)
-        deps = [_expand(e.file, tree)]
+        cwd = _expand(e.directory, tree, corpus)
+        work_dirs.add(cwd)
+        out = _unit_output(e, tree, corpus)
+        deps = [_expand(e.file, tree, corpus)]
         for mod in e.uses:
             owner = provider.get(mod.casefold())
             if owner is not None and owner != stem and owner in by_stem:
-                deps += [_unit_output(o, tree) for o in by_stem[owner]]
+                deps += [_unit_output(o, tree, corpus) for o in by_stem[owner]]
         lines.append(f'# {stem} ({e.language or "?"})')
         # A unit the build compiles in TWO steps (a scanned source: preprocess
         # then compile) is replayed in two: the preprocess command makes the
@@ -228,14 +257,15 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         # replaying it against the SOURCE would drop the defines that live on
         # the preprocess edge alone.
         if e.preprocess:
-            pp = _output_operand(e.preprocess, cwd, tree) or out
+            pp = _output_operand(e.preprocess, cwd, tree, corpus) or out
             lines.append(f'add_custom_command(OUTPUT "{_cmake_string(pp)}"')
             lines.append('  WORKING_DIRECTORY '
                          f'"{_cmake_string(cwd)}"')
             lines.append('  COMMAND "${CMAKE_COMMAND}" -E make_directory '
                          f'"{_cmake_string(str(Path(pp).parent))}"')
-            lines.append(_command_line(_expand(e.preprocess, tree)))
-            lines.append(f'  DEPENDS "{_cmake_string(_expand(e.file, tree))}"')
+            lines.append(_command_line(
+                _expand(_replay_step(e.preprocess, tree, corpus), tree, corpus)))
+            lines.append(f'  DEPENDS "{_cmake_string(_expand(e.file, tree, corpus))}"')
             lines.append('  VERBATIM)')
             deps = [pp] + deps
         lines.append(f'add_custom_command(OUTPUT "{_cmake_string(out)}"')
@@ -243,7 +273,7 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
                      f'"{_cmake_string(cwd)}"')
         lines.append('  COMMAND "${CMAKE_COMMAND}" -E make_directory '
                      f'"{_cmake_string(str(Path(out).parent))}"')
-        lines.append(_command_line(_expand(e.command_line(), tree)))
+        lines.append(_command_line(_expand(e.command_line(), tree, corpus)))
         for dep in dict.fromkeys(deps):
             lines.append(f'  DEPENDS "{_cmake_string(dep)}"')
         lines.append('  VERBATIM)')
@@ -254,17 +284,26 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     # ran in.  Nothing about the link line is re-derived (see the units'
     # note); a product DEPENDS on its members' objects and on the products of
     # the libraries it links.
-    by_output = {_expand(p.output, tree): p for p in protocol.products}
+    by_output = {_expand(p.output, tree, corpus): p for p in protocol.products}
     for i, prod in enumerate(protocol.products):
-        out = _expand(prod.output, tree)
-        cwd = _expand(prod.directory, tree) if prod.directory else tree
-        deps: list[str] = []
+        out = _expand(prod.output, tree, corpus)
+        cwd = _expand(prod.directory, tree, corpus) if prod.directory else tree
+        work_dirs.add(cwd)
+        unit_objs: list[str] = []
+        member_langs: list[str] = []
         for stem in prod.stems:
-            deps += [_unit_output(o, tree) for o in by_stem.get(stem, ())]
+            for o in by_stem.get(stem, ()):
+                unit_objs.append(_unit_output(o, tree, corpus))
+                # A unit with no declared language is Fortran: that is the
+                # default this project is built around, and the protocol's
+                # own reading (`_has_fortran`).  The LINK consults this to
+                # decide whether the recorded Fortran runtime is still needed.
+                member_langs.append(o.language or 'fortran')
+        deps: list[str] = list(unit_objs)
         for lib in prod.libs:
-            ref = _expand(lib, tree)
+            ref = _expand(lib, tree, corpus)
             if ref in by_output:
-                deps.append(_expand(by_output[ref].output, tree))
+                deps.append(_expand(by_output[ref].output, tree, corpus))
         lines.append(f'add_custom_command(OUTPUT "{_cmake_string(out)}"')
         lines.append('  WORKING_DIRECTORY '
                      f'"{_cmake_string(cwd)}"')
@@ -278,21 +317,38 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
             # is what a generator puts there, and what the protocol already
             # carries as `stems`.  Nothing is re-derived from the command.
             for rsp in prod.rspfiles:
-                rsp_path = _expand(rsp, tree)
+                rsp_path = _expand(rsp, tree, corpus)
                 if not str(rsp_path).startswith(os.sep):
                     rsp_path = str(Path(cwd) / rsp_path)
                 lines.append('  COMMAND "${CMAKE_COMMAND}" -E make_directory '
                              f'"{_cmake_string(str(Path(rsp_path).parent))}"')
-            lines.append(_command_line(_expand(prod.command, tree)))
+            lines.append(_command_line(
+                _product_command(prod, cwd, unit_objs, tree, corpus,
+                                 member_langs=member_langs,
+                                 link_driver=link_driver)))
         for dep in dict.fromkeys(deps):
             lines.append(f'  DEPENDS "{_cmake_string(dep)}"')
         lines.append('  VERBATIM)')
     lines.append('')
     if protocol.products:
-        outputs = ' '.join(f'"{_cmake_string(_expand(p.output, tree))}"'
+        outputs = ' '.join(f'"{_cmake_string(_expand(p.output, tree, corpus))}"'
                            for p in protocol.products)
         lines.append(f'add_custom_target(_replay ALL DEPENDS {outputs})')
     lines.append('')
+
+    # The working directories the edges above run in, made at CONFIGURE time.
+    # `file(MAKE_DIRECTORY)` (not a build-time command) because the `cd` CMake
+    # prepends from WORKING_DIRECTORY runs first and would fail on a directory
+    # nothing has made yet — the ordering a build-time `make_directory` cannot
+    # satisfy.  Only directories under THIS tree: a command working outside it
+    # is naming the capture tree, which the replay must not create in.
+    tree_prefix = str(tree).replace('\\', '/').rstrip('/')
+    for d in sorted(work_dirs):
+        dn = str(d).replace('\\', '/').rstrip('/')
+        if dn == tree_prefix or dn.startswith(tree_prefix + '/'):
+            lines.append(f'file(MAKE_DIRECTORY "{_cmake_string(d)}")')
+    if work_dirs:
+        lines.append('')
 
     # ── the caller's extra include directories ──
     # Empty by default: a pure replay needs none, and a path this generator
@@ -318,17 +374,25 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     # CMakeLists, and `lapack_testing.py` is `file(COPY)`d in.  CMake writes
     # them the same way, at configure time.
     support = list(getattr(protocol, 'support_files', ()) or ())
+    tree_root = str(tree).replace('\\', '/').rstrip('/')
     for f in support:
-        rel = _cmake_string(str(f.get('path') or ''))
+        rel = str(f.get('path') or '').replace('\\', '/')
         content = f.get('content')
         if not rel or content is None:
             continue
-        # Written where CMake's own `file(COPY)` would have put it: the
-        # BINARY directory.  The tests reference these by paths spelled
-        # `CMAKE_CURRENT_BINARY_DIR` (see the re-rooting above), so writing
-        # them to the source tree puts them one level away from every reader
-        # — and the failure is a test that cannot find its input file.
-        out_path = '${CMAKE_CURRENT_BINARY_DIR}/' + rel.replace('\\', '/')
+        # Written where the test that reads it will look, which the path
+        # itself says — the same rule the capture stored it by:
+        #   * a BARE name (no directory component) is read relative to the
+        #     command's working directory, which for a suite is the build
+        #     directory (LAPACK's ``lapack_testing.py``);
+        #   * a path WITH directories is `${TREE}`-relative, so it goes at
+        #     that path in THIS tree (LAPACK's ``TESTING/runtest.cmake``,
+        #     read from `{TREE}/TESTING/`).
+        # A blanket ``${CMAKE_CURRENT_BINARY_DIR}`` was wrong for the second
+        # kind, and the failure is a test that cannot find a file the
+        # recording already says where to put.
+        out_path = (f'${{CMAKE_CURRENT_BINARY_DIR}}/{rel}' if '/' not in rel
+                    else f'{tree_root}/{rel}')
         # A CMake BRACKET argument, because the content is source code: quotes,
         # semicolons and backslashes all survive it with no escaping at all.
         # The delimiter carries as many `=` as it takes for its own closing
@@ -342,13 +406,18 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         # whose working directory does not exist is "Failed to change
         # working directory" rather than a missing file — the error names
         # the directory and not what would have been in it.
-        parent = str(Path(out_path.replace('${CMAKE_CURRENT_BINARY_DIR}',
-                                           '.'))).replace('\\', '/')
-        parent = parent.rsplit('/', 1)[0]
-        if parent and parent != '.':
-            lines.append('')
-            lines.append(f'file(MAKE_DIRECTORY '
-                         f'"${{CMAKE_CURRENT_BINARY_DIR}}/{parent[2:]}")')
+        if out_path.startswith('${CMAKE_CURRENT_BINARY_DIR}/'):
+            parent = out_path[len('${CMAKE_CURRENT_BINARY_DIR}/'):]
+            parent = parent.rsplit('/', 1)[0] if '/' in parent else ''
+            if parent:
+                lines.append('')
+                lines.append('file(MAKE_DIRECTORY '
+                             f'"${{CMAKE_CURRENT_BINARY_DIR}}/{parent}")')
+        else:
+            parent = out_path.rsplit('/', 1)[0]
+            if parent and parent != tree_root:
+                lines.append('')
+                lines.append(f'file(MAKE_DIRECTORY "{_cmake_string(parent)}")')
         lines.append('')
         lines.append(f'file(WRITE "{_cmake_string(out_path)}" '
                      f'[{eq}[{content}]{eq}])')
@@ -371,7 +440,7 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
             # The tree placeholder can sit INSIDE an argument rather than at
             # its start: `-DOUTPUT=${TREE}/TESTING/dec.out`.  `expand_tree`
             # handles that, and refuses a bare `$` rather than passing it on.
-            return expand_tree(_cmake_string(str(text)), tree)
+            return expand_tree(_cmake_string(str(text)), tree, corpus)
 
         def _under_tree(path: str) -> bool:
             return path == tree_norm or path.startswith(tree_norm + '/')
@@ -458,7 +527,8 @@ def _ident(stem: str) -> str:
     return ''.join(c if c.isalnum() else '_' for c in stem)
 
 
-def _output_operand(command: str, cwd: str, tree: str) -> str | None:
+def _output_operand(command: str, cwd: str, tree: str,
+                   corpus: str | None = None) -> str | None:
     """The path a command's ``-o`` names, absolute, or ``None``.
 
     Used to locate the intermediate a preprocess step writes, so the compile
@@ -466,7 +536,7 @@ def _output_operand(command: str, cwd: str, tree: str) -> str | None:
     the command runs in — the same convention a compile database uses.
     """
     try:
-        argv = shlex.split(_expand(command, tree))
+        argv = shlex.split(_expand(command, tree, corpus))
     except ValueError:
         return None
     if '-o' not in argv:
@@ -478,7 +548,8 @@ def _output_operand(command: str, cwd: str, tree: str) -> str | None:
     return str(p if p.is_absolute() else Path(cwd) / p)
 
 
-def _unit_output(e: CompileEntry, tree: str) -> str:
+def _unit_output(e: CompileEntry, tree: str,
+                 corpus: str | None = None) -> str:
     """The object the unit's own command writes, as an absolute path.
 
     Read off the entry, not invented: the command's ``-o`` operand is
@@ -488,19 +559,19 @@ def _unit_output(e: CompileEntry, tree: str) -> str:
     the object lands — no rewriting, and the link line's own relative
     reference to it resolves the same way.
     """
-    cwd = Path(_expand(e.directory, tree))
-    out = Path(_expand(e.output, tree))
+    cwd = Path(_expand(e.directory, tree, corpus))
+    out = Path(_expand(e.output, tree, corpus))
     return str(out if out.is_absolute() else cwd / out)
 
 
-def _expand(text: str, tree: str) -> str:
+def _expand(text: str, tree: str, corpus: str | None = None) -> str:
     """Expand the placeholder, refusing a result CMake would misread.
 
     ``${TREE}`` left in the text is NOT harmless: CMake spells its own
     variables ``${...}``, so a leftover placeholder is read as an empty
     CMake variable and every path silently loses its root.
     """
-    out = expand_tree(text, tree)
+    out = expand_tree(text, tree, corpus)
     if '${' in out:
         raise ProtocolError(
             f'{text!r} still holds a "${{...}}" after expansion, which CMake '
@@ -512,7 +583,8 @@ def _cmake_string(text: str) -> str:
     return text.replace('\\', '/')
 
 
-def _generated_rules(protocol: Protocol, tree: str) -> list[tuple]:
+def _generated_rules(protocol: Protocol, tree: str,
+                     corpus: str | None = None) -> list[tuple]:
     """``(output, command, depends)`` for each generated source, expanded.
 
     Deduped by output: a build system may declare one generated file twice
@@ -521,11 +593,11 @@ def _generated_rules(protocol: Protocol, tree: str) -> list[tuple]:
     """
     seen: dict[str, tuple] = {}
     for g in protocol.generated_inputs:
-        out = _expand(g['output'], tree)
+        out = _expand(g['output'], tree, corpus)
         if out in seen:
             continue
-        depends = [_expand(d, tree) for d in (g.get('depends') or ())]
-        seen[out] = (out, _expand(g['command'], tree), depends)
+        depends = [_expand(d, tree, corpus) for d in (g.get('depends') or ())]
+        seen[out] = (out, _expand(g['command'], tree, corpus), depends)
     return [seen[k] for k in sorted(seen)]
 
 
@@ -606,6 +678,189 @@ def _command_line(command: str) -> str:
     if argv is None:
         return f'  COMMAND sh -c "{_shell_arg(command)}"'
     return '  COMMAND ' + ' '.join(f'"{_cmake_string(a)}"' for a in argv)
+
+
+#: The marker of CMake's own Fortran dependency bookkeeping, appended to the
+#: preprocess command of every Fortran target.  It reads a
+#: ``FortranDependInfo.json`` that CMake's Fortran-target support writes at
+#: CONFIGURE time and records the module/`include` edges it finds in a `.ddi`
+#: for the build system.
+_CMAKE_FORTRAN_BOOKKEEPING = 'cmake_ninja_depends'
+
+#: CMake's own DEP-TRACKING flag on a LINK command:
+#: ``-Wl,--dependency-file=<path>``.  The path is a ``.dir/link.d`` that CMake's
+#: own targets create at configure time — the same class of bookkeeping as
+#: ``cmake_ninja_depends`` above, and dropped for the same reason: a flat replay
+#: has no targets, so the directory is never made and the linker dies opening a
+#: file that belongs to a build it is not.  Measured: Reference-LAPACK's
+#: ``test_wq_zrwork``, ``cannot open dependency file
+#: TESTING/EIG/CMakeFiles/test_wq_zrwork.dir/link.d``.  The dependency edges
+#: themselves are already declared (``DEPENDS``), so nothing is lost.
+_LINK_DEPENDENCY_FILE = re.compile(r'(?<!\S)\S*--dependency-file=\S*')
+
+
+def _strip_link_bookkeeping(command: str) -> str:
+    """*command* without CMake's link dep-tracking flag (see the note above)."""
+    return _LINK_DEPENDENCY_FILE.sub('', command)
+
+
+def _replay_step(command: str, tree: str,
+                 corpus: str | None = None) -> str:
+    """A recorded PREPROCESS command, as the replay should run it.
+
+    The command a CMake build records for a Fortran unit's preprocess step is
+
+        gfortran -E <src> -o <pp> && cmake -E cmake_ninja_depends --tdi=... --ddi=...
+
+    — the second half is CMAKE'S OWN bookkeeping, reading a
+    ``FortranDependInfo.json`` that only CMake's Fortran TARGETS produce at
+    configure time.  A flat replay has no targets (every unit is a
+    ``add_custom_command``), so that file is never written and the step dies:
+
+        CMake Error: -E cmake_ninja_depends failed to parse
+        FortranDependInfo.json*  Syntax error: value, object or array expected
+
+    Dropped, because a replay already declares each unit's dependency edges
+    explicitly (``deps``, from ``uses``) and does not read the ``.ddi``.
+
+    The split is on the SHELL OPERATOR, not on the mere presence of the
+    tool: a corpus whose compiler genuinely runs that step (none does; it is
+    CMake's, never a compiler's) would keep it only if it were a pipeline.
+    Here every segment that is not the bookkeeping step is kept VERBATIM, so
+    the defines and flags that live on the preprocess edge alone survive —
+    the reason `preprocess` is replayed at all.
+    """
+    if _CMAKE_FORTRAN_BOOKKEEPING not in command:
+        return command
+    kept = [seg for seg in re.split(r'\s*&&\s*', command)
+            if _CMAKE_FORTRAN_BOOKKEEPING not in seg]
+    # Nothing left means the whole step was CMake's bookkeeping; the
+    # preprocessed file is produced some other way, or the corpus records a
+    # step this replay has no work to do for.
+    return ' && '.join(kept) if kept else ':'
+
+
+#: The placeholder a product's recorded ``command`` may carry where the OBJECT
+#: files of its member units belong: ``@{objects}``.  A command that spells its
+#: objects as literal paths cannot survive a unit changing LANGUAGE — the .f.o
+#: it names is not the .cpp.o the flipped unit now produces — and a corpus that
+#: is converted unit by unit is the whole reason this generator exists.  So the
+#: placeholder is resolved HERE, from the units the protocol SELECTED, which is
+#: the only place that knows each stem's chosen form.
+_OBJECTS_PLACEHOLDER = '@{objects}'
+
+
+def _product_command(prod, cwd: str, unit_objs: list[str], tree: str,
+                     corpus: str | None = None,
+                     *, member_langs: list[str],
+                     link_driver: str = '') -> str:
+    """*prod*'s recorded link command, re-spelled for the build being generated.
+
+    Two facts in a recorded link command are properties of the CAPTURE build
+    rather than of the corpus, and both are re-derived from the units the
+    build SELECTED — which is the only place that knows each stem's chosen
+    form:
+
+    * the OBJECT operands, replaced through ``@{objects}`` (see the
+      placeholder's own note);
+    * the LINK DRIVER, when a unit has been converted.  The recorded command
+      names the driver the capture linked with — for a corpus whose units were
+      Fortran, that driver is a Fortran one — and a build whose own units are
+      now C++ has ``operator new``, ``__gxx_personality_v0`` and the C++
+      runtime on its link line instead.  Measured on Reference-LAPACK:
+      ``xblat1d``'s own unit ``dblat1`` was converted, the command still ran
+      ``gfortran-13``, and the link died on ``undefined reference to
+      `operator new(unsigned long)'``.  The driver the corpus recorded stays
+      the AUTHORITY on which Fortran runtime the line carries — its units that
+      are STILL Fortran reference it — so the runtime is added, not removed.
+
+    A product whose members kept their recorded language passes through
+    verbatim, which is every corpus that is not being converted.
+    """
+    text = _strip_link_bookkeeping(_expand(prod.command, tree, corpus))
+    if _OBJECTS_PLACEHOLDER in text:
+        base = Path(cwd)
+        spelled: list[str] = []
+        for obj in unit_objs:
+            try:
+                spelled.append(str(Path(obj).relative_to(base)))
+            except ValueError:
+                spelled.append(obj)
+        # Replace with the joined objects AS TEXT: `_command_argv` splits on
+        # whitespace, and a link line's object list is exactly that.
+        text = text.replace(_OBJECTS_PLACEHOLDER, ' '.join(spelled))
+    # A product is linked by a DRIVER only when a compiler made it: an
+    # executable, or a SHARED library (a static archive is `ar`'s, and `ar`
+    # takes no runtime).  And the link is rebuilt only when a MEMBER was
+    # converted — a corpus with no converted unit replays its recorded
+    # command verbatim.
+    if not link_driver or 'cpp' not in member_langs:
+        return text
+    if prod.kind != 'exe' and not prod.shared:
+        return text
+    return _relink_with_cxx_driver(text, link_driver)
+
+
+def _relink_with_cxx_driver(text: str, link_driver: str) -> str:
+    """*text* linked by *link_driver*, keeping the recorded driver's runtime.
+
+    The C++ driver replaces the recorded one in argv[0] — the converted units
+    need a C++ link — and the FORTRAN runtime the recorded driver carried is
+    appended, because the recorded line lost it with the driver.
+
+    It is appended UNCONDITIONALLY (not only while some member is still
+    Fortran).  The recorded driver carried it unconditionally, and the
+    converted code itself may call a compiler BUILT-IN that no object defines
+    — `SECOND`, `ETIME` — so a member set that is entirely C++ can still need
+    it.  Measured on NASTRAN-95: `mds/nastran.f90` calls `SECOND`, and an
+    all-converted `nastran` linked by `g++` with no runtime dies on
+    ``undefined reference to `second_'``.  Adding it to a link that does not
+    need it is harmless (the runtime is present); omitting it where it is
+    needed fails the build.
+
+    Nothing changes when the recorded driver is not a Fortran one: a C++
+    driver already carries the C++ runtime, and a command driven by neither
+    (``ar``) is not a link this rule has anything to say about.
+    """
+    toks = _command_argv(text)
+    if toks is None:                 # a real shell line: leave it to the shell
+        return text
+    family = _fortran_family_of(toks[0])
+    if family is None:
+        return text
+    toks[0] = link_driver
+    runtime = _flag_table().get('runtime_libs', {}).get(family, '')
+    if runtime:
+        toks.append(runtime)
+    return shlex.join(toks)
+
+
+def _fortran_family_of(driver: str) -> str | None:
+    """The FORTRAN family *driver*'s basename belongs to, or ``None``.
+
+    Unlike :func:`_driver_family` this has no fallback: the question it
+    answers is "was this link driven by a Fortran compiler", and an unknown
+    driver (``ar``, ``ld``, an absolute path to neither) is a NO rather than
+    the default family — a default would relink an archive with a compiler.
+
+    Matched per HYPHEN-DELIMITED COMPONENT rather than by prefix, because the
+    name a build system records is often target-triplet-prefixed:
+    ``x86_64-linux-gnu-gfortran-13`` is the gfortran driver, and a prefix test
+    against ``gfortran`` misses it.  (``_driver_family`` misses it too; its
+    ``gfortran`` fallback is what hides that for the one family that happens
+    to be the default.)
+    """
+    components = Path(driver).name.split('-')
+    for family, prefixes in _flag_table()['drivers'].items():
+        if family in ('comment', 'cxx'):
+            continue
+        if any(name in components for name in prefixes):
+            return family
+    return None
+
+
+
+
 def _cmake_list(items: 'Iterable[str]') -> str:
     """*items* as one CMake list value.
 

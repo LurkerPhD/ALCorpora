@@ -139,6 +139,12 @@ def _parse(argv):
                     help='capture ONLY the build protocol.  For a corpus that '
                          'declares no acceptance yet; the flow then has no '
                          'plan to run it against.')
+    ap.add_argument('--corpus-folder', default=None,
+                    help="the folder the protocol is written beside -- what "
+                         "'${CORPUS}' denotes.  A corpus's validation data "
+                         "may sit BESIDE its checkout, so this is one level "
+                         "above '--project-root' when they differ; it "
+                         "defaults to the project root.")
     ap.add_argument('--project-root', default=None,
                     help="the project's own checkout, when it is not the "
                          "build tree's neighbour.  Read to learn which "
@@ -185,6 +191,8 @@ def main(argv=None) -> int:
     try:
         proto = extract_protocol(tree, tree_root=root, comment=args.comment,
                                  project_root=args.project_root,
+                                 corpus_folder=(args.corpus_folder
+                                                or args.project_root),
                                  prepare=declared, cfg=build)
     except ExtractionError as exc:
         print(f'REFUSED: {exc}', file=sys.stderr)
@@ -279,7 +287,9 @@ def _capture_and_prove_plan(proto, build: Path, root: Path, args) -> int:
         data = capture_verification(proto, build, root,
                                     project_root=args.project_root or None,
                                     declaration=args.declaration,
-                                    facts=args.facts)
+                                    facts=args.facts,
+                                    corpus_folder=(args.corpus_folder
+                                                   or args.project_root))
     except (ValueError, ExtractionError) as exc:
         print(f'REFUSED: no acceptance plan: {exc}', file=sys.stderr)
         print('A corpus that declares no way to verify a run cannot be driven '

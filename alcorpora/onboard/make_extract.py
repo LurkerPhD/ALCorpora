@@ -34,9 +34,11 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
+from alcorpora.private_protocol import (TREE, CORPUS, CompileEntry, Product,
+                                        Protocol)
 
-from .extract import ExtractionError, Toolchain, _absolutise_paths
+from .extract import (ExtractionError, Toolchain, _abstract_objects,
+                      _absolutise_paths)
 
 __all__ = ['OBJECTS_NOT_COMPARABLE', 'extract_make_protocol',
            'make_directories']
@@ -236,12 +238,18 @@ def _is_compiler(line: str) -> bool:
 
 def extract_make_protocol(tree: str | Path, *,
                           tree_root: str | Path | None = None,
-                          comment: str = '') -> Protocol:
+                          comment: str = '',
+                          project_root: str | Path | None = None,
+                          corpus_folder: str | Path | None = None) -> Protocol:
     """The private protocol describing the make build in *tree*.
 
     *tree* must ALREADY be built — the commands are read back out of what the
     project's own toolchain would run.  Raises :class:`ExtractionError`
     naming the gap when the build cannot be expressed as a protocol.
+
+    *project_root* is the corpus's own checkout, which is what `${CORPUS}`
+    denotes: the sources a make build only READS travel with it rather than
+    staying pinned to the machine that captured them.
     """
     tree_path = Path(tree).resolve()
     if not tree_path.is_dir():
@@ -254,6 +262,9 @@ def extract_make_protocol(tree: str | Path, *,
 
     root = Path(tree_root).resolve() if tree_root else tree_path
     tc = Toolchain(build=tree_path, root=root)
+    anchor = corpus_folder if corpus_folder is not None else project_root
+    if anchor is not None:
+        tc.corpus_root = Path(anchor).resolve()
     # What this build PRODUCES — the same rule the ninja backend follows, and
     # for the same reason: a path's meaning decides its spelling, so a
     # product left out of this set is spelled ABSOLUTELY and a replay writes
@@ -328,7 +339,12 @@ def extract_make_protocol(tree: str | Path, *,
             obj = src.stem + '.o'
             entries.setdefault(stem, CompileEntry(
                 directory=tc.dir_spelling(directory),
-                command=_synthetic_compile(argv, src, obj),
+                # `in_tree_space_cmd` for the same reason the ordinary compile
+                # path uses it: the synthesised command names the source
+                # absolutely, and that source is READ, so it must be spelled
+                # `${CORPUS}/...` or the protocol stays machine-bound.
+                command=tc.in_tree_space_cmd(
+                    _synthetic_compile(argv, src, obj), directory),
                 file=tc.in_tree_space(src), output=obj, stem=stem,
                 language='cpp' if src.suffix in ('.c', '.cpp', '.cc', '.cxx')
                 else 'fortran'))
@@ -339,14 +355,24 @@ def extract_make_protocol(tree: str | Path, *,
         stems = _resolve_objects(tc, directory, member_tokens, stem_of_object)
         members_of_archive[str(archive_path)] = tuple(stems)
         # The recorded `ar` line, so the replay builds the archive itself
-        # rather than only naming it (see _parse_link's note).
+        # rather than only naming it (see _parse_link's note).  Its MEMBER
+        # operands are abstracted to `@{objects}` for the same reason a
+        # link's are: `ar crs libnastran.a a42a8.o …` names the objects the
+        # CAPTURE build made, and a generated build puts them somewhere else
+        # (`obj/mis/a42a8.o`), so the bare name resolves to nothing and `ar`
+        # reports only "No such file or directory".  Abstraction is what lets
+        # the generator re-spell them from the units it actually selected.
         ar_line = _archive_line(directory, archive_path, member_tokens)
+        ar_cmd = (tc.in_tree_space_cmd(
+            _absolutise_paths(ar_line, str(directory)), directory)
+            if ar_line else '')
+        if ar_cmd:
+            ar_cmd = _abstract_objects(
+                ar_cmd, _spelled_members(tc, directory, member_tokens))
         products.append(Product(
             output=tc.in_tree_space(archive_path), kind='archive',
             stems=tuple(stems),
-            command=(tc.in_tree_space_cmd(
-                _absolutise_paths(ar_line, str(directory)), directory)
-                if ar_line else ''),
+            command=ar_cmd,
             directory=tc.dir_spelling(directory)))
 
     for directory, argv in links:
@@ -360,11 +386,12 @@ def extract_make_protocol(tree: str | Path, *,
             'the make build produces no archive and links no executable, so '
             'a state-driven build could produce nothing from it')
 
-    _refuse_missing_sources(entries)
+    _refuse_missing_sources(entries, tree_root=root,
+                            corpus_root=tc.corpus_root)
     return Protocol(compilation=list(entries.values()),
                     generated_inputs=[],
                     products=products,
-                    comment=comment or f'onboarded from {tree_path}')
+                    comment=comment or 'onboarded from ' + tc.in_tree_space(tree_path))
 
 
 # ── parsing ───────────────────────────────────────────────────
@@ -401,7 +428,24 @@ def _parse_compile(tc: Toolchain, line: str, argv: list[str],
     obj_out = (obj_path if obj_path.is_absolute() else directory / obj_path)
     return CompileEntry(
         directory=tc.dir_spelling(directory),
-        command=line,
+        # The source operand is re-spelled to the RESOLVED source, exactly as
+        # the ninja backend does (`extract._absolutise_paths(e.command, ...)`,
+        # there for the same measured reason).  A make build names the source
+        # RELATIVELY (`gfortran -c -o adri.o adri.f`, cwd `source/mis`), and a
+        # generated build of ANY tree that is not the make directory — the
+        # cross-language baseline's origin, an ALF flip tree — finds no
+        # `adri.f` there, because the sources live in the checkout the
+        # protocol's own `file` field already names.  Left relative, the unit
+        # compiles only when the source happens to sit beside the command.
+        # Measured: NASTRAN-95's origin build, `f951: Cannot open file
+        # 'adri.f'` on every unit.
+        #
+        # `in_tree_space_cmd` after it, exactly as the ninja backend does: the
+        # resolved source is a path the build only READS, so it must be
+        # spelled `${CORPUS}/...` like every other such path or the protocol
+        # stays pinned to the machine that captured it.
+        command=tc.in_tree_space_cmd(
+            _absolutise_paths(line, str(directory), src_path), directory),
         file=tc.in_tree_space(src_path),
         output=tc.in_tree_space(obj_out),
         stem=tc.stem_of(src_path),
@@ -529,6 +573,24 @@ def _archive_line(directory: Path, archive: Path, members: list[str]) -> str:
                      for m in members)])
 
 
+def _spelled_members(tc: Toolchain, directory: Path,
+                     members: list[str]) -> list[str]:
+    """The member tokens AS THE RE-ROOTED COMMAND SPELLS THEM.
+
+    The command is re-rooted token by token (``in_tree_space_cmd`` →
+    ``_spell_token``), and that spelling is not uniform: a bare token with no
+    slash is left exactly as it stands (``bldpk.o``), while a path-like one is
+    resolved against the make directory and re-spelled to ``${TREE}/…``
+    (``../bd/dpdcbd.o`` → ``${TREE}/source/bd/dpdcbd.o``).  The spelling
+    ``_abstract_objects`` matches must therefore be the POST-re-rooting one,
+    or the members half-match — measured on NASTRAN-95, the ``mds`` members
+    (bare) collapsed into the placeholder while the ``../bd/…`` ones stayed
+    behind as unabstracted ``${TREE}/source/bd/*.o`` operands, so a generated
+    build looked for objects the make tree never made.
+    """
+    return [tc._spell_token(m, directory) for m in members]
+
+
 def _parse_link(tc: Toolchain, directory: Path, argv: list[str],
                 stem_of_object: dict[str, str],
                 members_of_archive: dict[str, tuple[str, ...]]
@@ -543,6 +605,14 @@ def _parse_link(tc: Toolchain, directory: Path, argv: list[str],
     driver = Path(argv[0]).name
     objects: list[str] = []
     libs: list[str] = []
+    #: The member operands AS THE COMMAND SPELLS THEM — relative to the make
+    #: directory (`nastran.f90`, `bldpk.o`), not the tree-space path a compile
+    #: entry uses.  These are what `_abstract_objects` matches to collapse the
+    #: link line's members into one `@{objects}`, so the generator can re-spell
+    #: them from the units the CURRENT build selects (a member converted to C++
+    #: has a different object, and one compiled from source is spelled as that
+    #: source — both would otherwise name a file the replay never made).
+    members: list[str] = []
     for token in argv[i + 2:]:
         if token.startswith('-'):
             continue
@@ -550,6 +620,7 @@ def _parse_link(tc: Toolchain, directory: Path, argv: list[str],
             src = (Path(token) if Path(token).is_absolute()
                    else directory / token)
             objects.append(tc.stem_of(src))
+            members.append(token)
             continue
         p = Path(token)
         absolute = str((p if p.is_absolute() else directory / p).resolve())
@@ -576,19 +647,26 @@ def _parse_link(tc: Toolchain, directory: Path, argv: list[str],
                 f'{directory} links {token}, which no compile in this build '
                 f'produces.  The link line cannot be expressed as stems.')
         objects.append(stem)
+        members.append(token)
     out_abs = (out if out.is_absolute() else directory / out)
     # The record: the EXACT link command and the directory it ran in, both
     # re-spelled against the tree — a replay runs them verbatim, and a
     # directory left absolute would make it write into the CAPTURE tree.
+    # The member operands are then abstracted to `@{objects}` (see
+    # :func:`extract._abstract_objects`): the same reason the archive's are.
+    cmd = tc.in_tree_space_cmd(
+        _absolutise_paths(shlex.join(argv), str(directory)), directory)
+    if members:
+        cmd = _abstract_objects(cmd, _spelled_members(tc, directory, members))
     return Product(output=tc.in_tree_space(out_abs), kind='exe',
                    stems=tuple(objects), libs=tuple(libs), driver=driver,
-                   command=tc.in_tree_space_cmd(
-                       _absolutise_paths(shlex.join(argv), str(directory)),
-                       directory),
+                   command=cmd,
                    directory=tc.dir_spelling(directory))
 
 
-def _refuse_missing_sources(entries: dict[str, CompileEntry]) -> None:
+def _refuse_missing_sources(entries: dict[str, CompileEntry], *,
+                            tree_root: Path | str | None = None,
+                            corpus_root: Path | str | None = None) -> None:
     """A unit whose source is absent cannot be built by a generated build.
 
     A Makefile that GENERATES its sources uses ``$(shell ...)``, which
@@ -596,12 +674,23 @@ def _refuse_missing_sources(entries: dict[str, CompileEntry]) -> None:
     them) but no rule for them appears in the dry run.  A generated build
     would then look for a source nothing produces.  Detected here, where the
     gap can be named.
+
+    A spelling that is a placeholder is RESOLVED before the test, never
+    skipped as a string: ``${CORPUS}/src/a.f`` names a real file (it is what
+    the corpus ships), so testing the literal text would report every corpus
+    source as missing.  ``${TREE}`` entries ARE skipped -- an output this
+    build writes does not exist yet at read time and must not.
     """
     missing: list[str] = []
     for entry in entries.values():
         if entry.file.startswith(TREE):
             continue                    # an output this build writes
-        if not Path(entry.file).exists():
+        real = entry.file
+        if CORPUS in real:
+            if corpus_root is None:
+                continue                # cannot resolve it; not this check's call
+            real = real.replace(CORPUS, str(corpus_root))
+        if not Path(real).exists():
             missing.append(entry.stem)
     if missing:
         raise ExtractionError(

@@ -77,6 +77,7 @@ class Env:
     cases_root: Path | None = None   # overrides a plan's relative case root
     protocol_tests: list | None = None   # for cases.kind=build_system_tests
     home: Path | None = None      # a per-run scratch root the plan may stage into
+    corpus: Path | None = None    # what `${CORPUS}` means: the corpus checkout
 
 
 @dataclass
@@ -182,7 +183,8 @@ def resolve(text: str, env: Env, case: Case | None = None) -> str:
     something the mechanism does not have, and an empty path is the failure
     that names nothing.
     """
-    spelled = expand_tree(str(text), env.tree) if '$' in str(text) else str(text)
+    spelled = (expand_tree(str(text), env.tree, corpus=env.corpus)
+               if '$' in str(text) else str(text))
     values = _bindings(env, case)
     for key in sorted(values, key=len, reverse=True):
         spelled = spelled.replace('{' + key + '}', values[key])
@@ -1271,11 +1273,26 @@ def origin_ready(plan, env: Env) -> bool:
 
     For a self-verifying corpus there is nothing to store, so the plan names
     a stamp recording that a clean reference run happened.
+
+    NO CASES DISCOVERED IS NOT READY.  The cases come from the run's own tree
+    (`${TREE}/verification`), which a corpus that ships its decks deploys into
+    every tree it builds — including the origin.  On a tree where that has
+    not happened yet, `discover` returns nothing and the loop below would
+    never run, so the function would answer True about an origin holding NO
+    goldens at all: the caller would skip the reference run and every case
+    would then fail with "no golden".  Measured: NASTRAN-95 on a clean
+    `build_nastran` (132/132 "no golden").  An empty discovery is the
+    chicken-and-egg state — the reference run is exactly what would populate
+    it — so it must read as "not ready", which is what makes the caller build
+    the origin.
     """
     if plan.golden.source == 'none':
         return bool(plan.golden.stamp) and \
             (Path(resolve(plan.golden.root, env)) / plan.golden.stamp).is_file()
-    for case in discover(plan, env):
+    cases = list(discover(plan, env))
+    if not cases:
+        return False
+    for case in cases:
         case = _with_golden(plan, env, case)
         if case.golden is None or not case.golden.is_file():
             return False
@@ -1301,7 +1318,8 @@ def ensure_reference(plan, env: Env) -> int:
     """
     ref = Env(target=env.target, tree=env.tree, origin=env.origin,
               results=env.results, jobs=env.jobs, cases_root=env.cases_root,
-              protocol_tests=env.protocol_tests)
+              protocol_tests=env.protocol_tests, home=env.home,
+              corpus=env.corpus)
     # The reference run must not be judged against goldens that do not exist
     # yet, so it runs with the comparison assertions removed and the plan's
     # own requirement relaxed to "the cases ran".

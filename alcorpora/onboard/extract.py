@@ -62,9 +62,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from alcorpora.output_layout import _owning_root
-from alcorpora.private_protocol import (TREE, CompileEntry, Product, Protocol,
-                                  canonical_stem, escape_tree, expand_tree,
-                                  normalise_build)
+from alcorpora.private_protocol import (TREE, CORPUS, CompileEntry, Product,
+                                  Protocol, canonical_stem, escape_roots,
+                                  escape_tree, expand_tree, normalise_build)
 
 if TYPE_CHECKING:  # pragma: no cover
     from .selfcheck import CheckReport
@@ -294,6 +294,36 @@ class Toolchain:
     #: because what a path MEANS decides how it is spelled (see below).
     produced: frozenset = frozenset()
 
+    #: The corpus's own checkout, when the caller knows it.  Paths under it
+    #: that the build only READS (a shipped source, a resource) travel with
+    #: the corpus, so they are spelled ``${CORPUS}/<rel>`` rather than
+    #: absolute -- which is what keeps a protocol from pinning itself to the
+    #: machine that captured it.  An IN-SOURCE build has this equal to
+    #: :attr:`root`, and that is fine: produced paths are answered ``${TREE}``
+    #: first, so only the read half is re-rooted here.
+    corpus_root: 'Path | None' = None
+
+    def _read_spelling(self, a: Path) -> str | None:
+        """*a* spelled against the corpus anchor, or ``None`` when neither root.
+
+        The READ half of :meth:`in_tree_space`: a shipped path under the
+        corpus checkout becomes ``${CORPUS}/<rel>``.  It is the produced/read
+        split, not "which tree", that decides — an IN-SOURCE build has the
+        corpus and the build tree at the same path, and its sources are still
+        read, so they still travel with the corpus rather than the machine.
+        A produced path never reaches here: :meth:`in_tree_space` answers it
+        with ``${TREE}`` first.
+        """
+        c = self.corpus_root
+        if c is None:
+            return None
+        try:
+            rel = Path(a).relative_to(Path(c))
+        except ValueError:
+            return None
+        text = rel.as_posix()
+        return CORPUS if text == '.' else f'{CORPUS}/{escape_tree(text)}'
+
     def in_tree_space(self, path: str | Path) -> str:
         """*path* in the protocol's spelling.
 
@@ -310,7 +340,10 @@ class Toolchain:
           never have.  Measured: the replayed build died on it.
 
         Anything above the root is absolute, because the replay reads it as
-        it stands.
+        it stands — unless the corpus checkout is known and the path is under
+        it, in which case it is ``${CORPUS}/<rel>``: a shipped file travels
+        with the corpus, so spelling it absolute would pin the protocol to
+        one machine for no gain (see :attr:`corpus_root`).
 
         The re-rooting escapes ``$`` (see
         :func:`alcorpora.private_protocol.escape_tree`).  It has to: a build
@@ -319,19 +352,15 @@ class Toolchain:
         back as a placeholder nobody wrote.
         """
         a = self.to_abs(path)
-        if str(a) not in self.produced:
+        if str(a) in self.produced:
             try:
-                a.relative_to(self.root)
+                rel = a.relative_to(self.root)
             except ValueError:
-                pass
-            else:
                 return escape_tree(str(a))
-        try:
-            rel = a.relative_to(self.root)
-        except ValueError:
-            return escape_tree(str(a))
-        text = rel.as_posix()
-        return TREE if text == '.' else f'{TREE}/{text}'
+            text = rel.as_posix()
+            return TREE if text == '.' else f'{TREE}/{text}'
+        spelled = self._read_spelling(a)
+        return spelled if spelled is not None else escape_tree(str(a))
 
     def dir_spelling(self, path: str | Path) -> str:
         """A DIRECTORY's spelling: under the tree it travels, else absolute.
@@ -341,13 +370,16 @@ class Toolchain:
         a build directory is not produced by anything, but a replay must run
         its commands in ITS OWN copy of it, not in the tree the protocol was
         captured from.  So a directory under the root is spelled ``${TREE}``
-        regardless of whether anything writes it.
+        regardless of whether anything writes it.  A directory under the
+        corpus checkout (and not under the build tree) travels with the
+        corpus, so it is ``${CORPUS}``.
         """
         a = self.to_abs(path)
         try:
             rel = a.relative_to(self.root)
         except ValueError:
-            return escape_tree(str(a))
+            spelled = self._read_spelling(a)
+            return spelled if spelled is not None else escape_tree(str(a))
         text = rel.as_posix()
         # Escape the RELATIVE part only: `${TREE}` must stay a placeholder.
         return TREE if text == '.' else f'{TREE}/{escape_tree(text)}'
@@ -442,6 +474,13 @@ class Toolchain:
                         return tok
                     if str(resolved) in self.produced:
                         return f'{flag}={self.in_tree_space(resolved)}'
+                    # A value under the corpus is READ too, exactly as a bare
+                    # operand is: `--src-orig=<corpus>/.../dasum.f` is CMake's
+                    # own record of where the source came from, and leaving it
+                    # absolute keeps a machine path in the file for no gain.
+                    spelled = self._read_spelling(resolved)
+                    if spelled is not None:
+                        return f'{flag}={spelled}'
             return tok
         # A SHELL FRAGMENT — the inner script of a nested `sh -c "..."` — is
         # not a path, so it must never be resolved or prefixed as one.  It is
@@ -486,8 +525,11 @@ class Toolchain:
             return escape_tree(tok, self.root)
         if str(resolved) in self.produced:
             return self.in_tree_space(resolved)
-        # Not produced: it is READ, so it keeps naming the capture tree.
-        return str(resolved)
+        # Not produced: it is READ, so it travels with the corpus checkout
+        # when one is known (``${CORPUS}/<rel>``) and otherwise keeps naming
+        # the capture tree absolutely.
+        spelled = self._read_spelling(resolved)
+        return spelled if spelled is not None else str(resolved)
 
     def in_tree_space_cmd(self, command: str,
                           directory: 'Path | None' = None) -> str:
@@ -527,7 +569,8 @@ class Toolchain:
         try:
             argv = shlex.split(command)
         except ValueError:
-            return escape_tree(command, self.root)
+            return escape_roots(command, [(self.root, TREE),
+                                          (self.corpus_root, CORPUS)])
         out: list[str] = []
         where = Path(directory) if directory is not None else self.build
         for tok in argv:
@@ -729,17 +772,22 @@ def _stem_collisions(tc: Toolchain) -> dict[str, list[str]]:
     return out
 
 
-def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str]]:
-    """``(entries, object -> stem)`` for the corpus's translation units.
+def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str],
+                                   dict[str, str]]:
+    """``(entries, object -> stem, object -> its compile flags)``.
 
-    Two things are returned because they answer different questions and must
-    not be conflated.  The ENTRIES are the protocol's view: one per stem,
-    because a stem is the protocol's key.  The MAP is the build's view: one
-    entry per compiled OBJECT, because a source built into several products
-    produces several objects and a link edge names whichever one it wants.
+    Three things are returned because they answer different questions and
+    must not be conflated.  The ENTRIES are the protocol's view: one per
+    stem, because a stem is the protocol's key.  The FIRST MAP is the
+    build's view: one entry per compiled OBJECT, because a source built into
+    several products produces several objects and a link edge names
+    whichever one it wants.  The SECOND MAP is what lets a link operand be
+    judged REPRODUCIBLE from an entry: the entry is one object, but a source
+    compiled once per product has several objects that differ only in where
+    they are written, and this is where each one's flags are kept.
 
-    Deriving the map from the deduped entries loses all but one of those —
-    which is a protocol that validates and then cannot link.
+    Deriving the first map from the deduped entries loses all but one of
+    those — which is a protocol that validates and then cannot link.
     """
     collisions = _stem_collisions(tc)
     if collisions:
@@ -753,6 +801,7 @@ def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str]]:
               f'back to the basename. Pass the tree above it.')
     out: list[CompileEntry] = []
     by_object: dict[str, str] = {}
+    obj_norm: dict[str, str] = {}
     seen: set[tuple[str, str]] = set()
     for key, e in sorted(_edges(tc, _raw_entries(tc)).items()):
         src = e.real
@@ -761,6 +810,16 @@ def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str]]:
         stem = tc.stem_of(src)
         language = 'fortran' if src.suffix in FORTRAN_EXTS else 'cpp'
         by_object[key] = stem
+        # Every object's OWN compile flags, kept before the dedup below: a
+        # source built once per product has several objects that differ only
+        # in their output path, and `_products` needs each one's flags to
+        # tell that case from the same source built with DIFFERENT flags.
+        # Re-rooted exactly as the entry's own command is, so the two are
+        # comparable (the entries carry `${TREE}`/`${CORPUS}`, the raw edges
+        # absolute capture paths).
+        if e.command:
+            obj_norm[key] = _norm_cmd(tc.in_tree_space_cmd(
+                _absolutise_paths(e.command, e.directory, src)))
         if (stem, language) in seen:
             # The same (stem, language) twice is ONE translation unit compiled
             # into several products: LAPACK builds 72 of TESTING's helpers
@@ -770,8 +829,9 @@ def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str]]:
         provides, uses = _module_edges(src)
         # Paths first, then the tree placeholder: absolutising uses the
         # capture directory, which the placeholder would have erased.
-        cmd = _absolutise_paths(e.command, e.directory)
-        pp = _absolutise_paths(e.preprocess, e.directory) if e.preprocess else ''
+        cmd = _absolutise_paths(e.command, e.directory, src)
+        pp = (_absolutise_paths(e.preprocess, e.directory, src)
+              if e.preprocess else '')
         out.append(CompileEntry(
             directory=tc.dir_spelling(e.directory),
             command=tc.in_tree_space_cmd(cmd),
@@ -787,7 +847,7 @@ def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str]]:
     if not out:
         raise ExtractionError(
             'no translation units were found in the compile database')
-    return out, by_object
+    return out, by_object, obj_norm
 
 
 def _stem_of(src: Path, roots: 'Path | list[Path]') -> str:
@@ -835,7 +895,8 @@ def _rel(path: Path, base: Path) -> str:
 _RELATIVE_PATH_FLAGS = ('-J', '-I', '-module', '-isystem')
 
 
-def _absolutise_paths(command: str, directory: str) -> str:
+def _absolutise_paths(command: str, directory: str,
+                      source: 'Path | None' = None) -> str:
     """Re-spell a command's relative path operands, against *directory*.
 
     A recorded command is only meaningful in the directory it was recorded
@@ -849,6 +910,18 @@ def _absolutise_paths(command: str, directory: str) -> str:
     a way that LOOKS self-consistent: every unit in the replay shares one
     working directory, so they all agree with each other and disagree only
     with the project.
+
+    *source* is the unit's OWN source, already resolved.  It is re-spelled to
+    the same absolute path, because a bare source operand is relative to
+    *directory* like any other and a replay that runs elsewhere must still
+    read the source the entry names:
+
+        gfortran -c -o bldpk.o bldpk.f      (a make build, cwd source/mds)
+
+    The entry's ``file`` already says where that source IS; leaving the
+    operand relative made the command depend on the source being staged into
+    the replay tree, which is staging nobody declared (measured: NASTRAN-95,
+    1831 units, every source operand relative).
     """
     try:
         argv = shlex.split(command)
@@ -875,7 +948,15 @@ def _absolutise_paths(command: str, directory: str) -> str:
                 i += 1
                 break
         else:
-            out.append(tok)
+            # A BARE operand that IS this unit's source: re-spelled to the
+            # resolved source, so the unit is compiled from the file its own
+            # ``file`` field names.  Only when it resolves to the source —
+            # another bare token (a flag value, a name) is left alone.
+            if (source is not None and not tok.startswith(('-', '${'))
+                    and Path(tok).name == source.name):
+                out.append(str(source))
+            else:
+                out.append(tok)
             i += 1
     return shlex.join(out)
 
@@ -928,7 +1009,121 @@ def _link_targets(tc: Toolchain) -> list[tuple[str, str, bool]]:
     return sorted(set(out))
 
 
-def _products(tc: Toolchain, by_object: dict[str, str]) -> list[Product]:
+def _norm_cmd(command: str) -> str:
+    """*command* with its build-local PATH operands removed, for comparison.
+
+    Two objects built from one source differ ONLY in the paths THIS
+    invocation writes and reads — the object (``-o <path>``) and, for a
+    scanned source, the preprocessed intermediate it compiles.  Those name
+    where a particular product put its copy; they say nothing about the
+    translation unit, so a link may use either.  Stripping them leaves the
+    FLAGS, which is what actually distinguishes two builds of one source:
+    a header-only variant compiled with ``-DFMT_HEADER_ONLY`` keeps its
+    ``-D`` and stays different, while LAPACK's per-driver copies — which
+    differ in no flag — become equal.
+
+    Flag VALUES are kept: they arrive joined (``-I<dir>``, ``-J<dir>``), so
+    only a BARE path operand (one starting with ``/`` or a placeholder) is
+    dropped.  A separate-valued flag would be the case to watch, and these
+    builds spell none.
+    """
+    toks = shlex.split(command)
+    out: list[str] = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t == '-o':
+            i += 2                      # drop `-o` AND the object it names
+            continue
+        if t.startswith('/') or t.startswith('$'):
+            i += 1                      # a bare path operand (the input)
+            continue
+        out.append(t)
+        i += 1
+    return ' '.join(out)
+
+
+def _is_derivable_object(spelled: str, stem: str,
+                         entry_norm: dict[str, str],
+                         obj_norm: dict[str, str]) -> bool:
+    """Whether *spelled* is an object *stem*'s own compile produces.
+
+    ``@{objects}`` is expanded from the units the build SELECTED, one object
+    per stem — the object the entry's own command writes.  A link operand
+    that IS that object is reproducible from the units and may be abstracted.
+
+    A build may compile ONE source into several objects (per target), and
+    those objects are the SAME translation unit when the only difference is
+    where they are written: LAPACK compiles 72 TESTING helpers once per
+    driver (c/d/s/z) with identical flags, so linking any of them is
+    equivalent and any may collapse to the placeholder.  What must NOT be
+    abstracted is an object built with DIFFERENT flags — a header-only
+    variant of the same source is a different translation unit, and the
+    substitution would silently swap in the one the stem map has (measured:
+    fmt links a per-target ``__/src/os.cc.o`` and the substitution put in
+    the library's ``fmt.dir/src/os.cc.o``, which lacks
+    ``report_system_error``).  Comparing the commands with their output
+    operand removed is what separates the two: same flags → derivable,
+    different flags → left verbatim, which is the verbatim-replay case.
+    """
+    mine = obj_norm.get(spelled)
+    want = entry_norm.get(stem)
+    return mine is not None and want is not None and mine == want
+
+
+def _abstract_objects(command: str, spellings: 'list[str]') -> str:
+    """*command* with its member-object operands replaced by ``@{objects}``.
+
+    A link command names the objects of the units it links, and it names them
+    as THIS build spelled them (``.../blas_obj.dir/isamax.f.o``).  That is a
+    fact about the capture, not about the product: a unit may be built from a
+    different language later, and its object becomes a different file — the
+    recorded operand then names one that is not made, and the link dies on a
+    missing file with no error that points at a language change (measured:
+    LAPACK's ``libblas.a`` asked for ``isamax.f.o`` after ``isamax`` was
+    converted, and ``ar`` reported only "No such file or directory").
+
+    The product's members are already recorded as STEMS, so the operand list
+    is redundant with information the protocol holds; collapsing it to one
+    placeholder lets the generator expand it from the units it SELECTED.  The
+    ``stems`` order is preserved, so the operands keep their recorded order.
+
+    Only the operands named by *spellings* are touched; every other token —
+    the compiler, the flags, the output path, a library path — is the
+    build's and stays verbatim.  A command with no member operand (nothing to
+    abstract) is returned unchanged, which is the verbatim-replay case.
+    """
+    out = command
+    touched = False
+    for spell in dict.fromkeys(spellings):
+        for spelled in (f"'{spell}'", f'"{spell}"', spell):
+            # A WHOLE token, bounded by whitespace (or the string's ends) —
+            # NOT a substring.  A plain `replace` matched inside longer
+            # operands, and a make directory names its members by bare
+            # basenames, so `d.o` is a substring of `dl.o`, `fl.o` of `flb.o`
+            # — replacing those corrupted the tokens they sat in (measured:
+            # `ar crs libnastran.a cm@{objects} d@{objects} dl@{objects} …`).
+            # A path spelling never collided this way, which is why only the
+            # make path exposed it.
+            pat = re.compile(r'(?<!\S)' + re.escape(spelled) + r'(?!\S)')
+            if pat.search(out):
+                out = pat.sub('\x00', out)
+                touched = True
+                break
+    if not touched:
+        return command
+    # One placeholder for the whole run: a build links a set of objects, and
+    # the set is exactly the product's members, so N operands become ONE name
+    # the generator resolves (`flat_cmake._product_command`).  Runs collapse
+    # to a single `@{objects}`; a run left split would expand to the members
+    # once per operand.
+    out = re.sub(r'(?:\x00\s*)+', '@{objects} ', out).replace('\x00', '')
+    return out
+
+
+def _products(tc: Toolchain, entries: list[CompileEntry],
+              by_object: dict[str, str],
+              obj_norm: dict[str, str]) -> list[Product]:
     """The link products, with their members recorded as STEMS.
 
     Members are stems, never file names: a member spelled ``isamax.f.o``
@@ -946,15 +1141,41 @@ def _products(tc: Toolchain, by_object: dict[str, str]) -> list[Product]:
     # than re-deriving a link line (see Product.command).  Asked of the same
     # subtool and the same way the generated sources' commands are.
     commands = tc.commands_for([t for t, _, _ in targets])
+    #: Stem -> the compile command's flags with its output operand removed —
+    #: what a `@{objects}` expansion would produce for that stem is an object
+    #: built the SAME way, so a recorded operand whose own compile matches is
+    #: derivable from the units and may be abstracted.  One that does NOT
+    #: match was built differently (a header-only variant of the same source,
+    #: different defines) and must be replayed verbatim (see the abstraction's
+    #: note).  The output path is left out of the comparison because a source
+    #: compiled once per product differs there and nowhere else.
+    entry_norm: dict[str, str] = {}
+    for e in entries:
+        entry_norm.setdefault(e.stem, _norm_cmd(e.command))
     out: list[Product] = []
     for (target, kind, shared), (explicit, order), command in zip(
             targets, inputs, commands):
         objects: list[str] = []
         libs: list[str] = []
+        obj_spellings: list[str] = []
+        #: Whether EVERY member operand is the object its unit's own compile
+        #: entry writes — i.e. a `@{objects}` expansion reproduces this
+        #: command's operand list exactly.  A build that compiles one source
+        #: several times (per-target objects, different defines) records
+        #: operands the stem map cannot reproduce, and abstracting them away
+        #: would silently swap in the ONE object the stem does have.
+        derivable = True
         for tok in (*explicit, *order):
-            stem = by_object.get(str(tc.to_abs(tok)))
+            abs_tok = str(tc.to_abs(tok))
+            stem = by_object.get(abs_tok)
             if stem is not None:
                 objects.append(stem)
+                # How the command SPELLS this object, in the re-rooted
+                # space — the operand `_abstract_objects` will replace.
+                obj_spellings.append(tc.in_tree_space(abs_tok))
+                if not _is_derivable_object(abs_tok, stem, entry_norm,
+                                            obj_norm):
+                    derivable = False
                 continue
             if Path(tok).suffix in _LIB_EXT:
                 libs.append(tc.in_tree_space(tok))
@@ -965,6 +1186,23 @@ def _products(tc: Toolchain, by_object: dict[str, str]) -> list[Product]:
             # the build system makes for itself (CMake probes the compiler
             # this way).  It is not part of the corpus's protocol.
             continue
+        # Re-rooted like every other recorded command, so a replay writes
+        # its products into ITS tree, not the capture tree.  The object
+        # operands are then abstracted to `@{objects}` (see
+        # :func:`_abstract_objects`) — but ONLY when they are derivable from
+        # the units: they name the objects the CAPTURE build made, and a link
+        # edge whose members change language must name the ones the CURRENT
+        # build makes.  An operand the stem map cannot reproduce (a
+        # per-target object, one source compiled twice) is left verbatim,
+        # because `@{objects}` would replace it with the single object that
+        # stem DOES have — silently (measured: fmt's `format-impl-test` links
+        # `__/src/os.cc.o`, a header-only build of `src/os.cc`; the
+        # abstraction swapped in the library's `fmt.dir/src/os.cc.o`, which
+        # lacks `report_system_error`).
+        cmd = tc.in_tree_space_cmd(
+            _absolutise_paths(command, str(tc.build))) if command else ''
+        if command and derivable:
+            cmd = _abstract_objects(cmd, obj_spellings)
         out.append(Product(
             output=tc.in_tree_space(target),
             kind=kind,
@@ -975,10 +1213,7 @@ def _products(tc: Toolchain, by_object: dict[str, str]) -> list[Product]:
             # it may be one this protocol does not build.
             stems=tuple(objects),
             libs=tuple(libs) if kind == 'exe' else (),
-            # Re-rooted like every other recorded command, so a replay writes
-            # its products into ITS tree, not the capture tree.
-            command=tc.in_tree_space_cmd(
-                _absolutise_paths(command, str(tc.build))) if command else '',
+            command=cmd,
             directory=tc.dir_spelling(tc.build),
             # The response files THIS command reads, by the path it spells.
             # Read off the recorded command rather than the build's bindings,
@@ -1125,7 +1360,7 @@ def capture_build(proto: Protocol, tree_root: Path | str, *,
     for e in proto.compilation:
         for flag, operand in _dir_operands(e.command or ''):
             bucket = mods if _DIR_FLAGS[flag] == 'module_dirs' else incs
-            bucket.append(_tree_spelling(Path(operand), tree))
+            bucket.append(_repl_spelling(operand, tree))
     flags = cfg.get('flags') if isinstance(cfg.get('flags'), dict) else {}
     optimize = flags.get('optimize') or cfg.get('optimize') or {}
     policy = flags.get('policy') or cfg.get('policy_flags') or []
@@ -1245,10 +1480,29 @@ def subproject_roots(build: Path | str,
         return str(Path(text).resolve())
 
     home = values.get('CMAKE_HOME_DIRECTORY', '')
-    subdirs = {
-        _norm(v) for k, v in values.items()
-        if k.endswith('_SOURCE_DIR') and v and _norm(v) != _norm(home)
-    } if home else set()
+    if not home:
+        return ()
+    home_n = _norm(home)
+    # The project the corpus IS: the one whose source dir is the home.  Its
+    # binary dir is the corpus's OWN build output — LAPACK's `build/` holds
+    # LAPACK's own generated sources — so it is NOT vendored, even though the
+    # path differs from the home.  A corpus vendoring a library gets that
+    # library's binary dir instead (MYSTRAN's `Binaries/lapack`), and the two
+    # are told apart by PROJECT NAME, not by the path.
+    home_projects = {
+        k[: -len('_SOURCE_DIR')] for k, v in values.items()
+        if k.endswith('_SOURCE_DIR') and v and _norm(v) == home_n
+    }
+    subdirs: set[str] = set()
+    for k, v in values.items():
+        if not v:
+            continue
+        for suffix in ('_SOURCE_DIR', '_BINARY_DIR'):
+            if k.endswith(suffix):
+                if k[: -len(suffix)] in home_projects:
+                    break             # the corpus's own project
+                subdirs.add(_norm(v))
+                break
     if not subdirs:
         return ()
     return tuple(sorted(subdirs))
@@ -1324,29 +1578,41 @@ def own_roots_for(proto: Protocol, build: Path | str,
 def _vendored_stems(proto: Protocol, build: Path | str,
                     tree_root: Path | str,
                     project_root: Path | str | None) -> set[str]:
-    """The units that belong to a library the project vendored."""
+    """The units that belong to a library the project vendored.
+
+    TWO signals, UNIONED.  ``.gitmodules`` names the directories the project
+    checked out as libraries; the build's cache names each sub-project's
+    ``_SOURCE_DIR`` AND its ``_BINARY_DIR``, and the binary dir is where a
+    library that GENERATES sources writes them.  Neither alone is the whole
+    vendored set: ``.gitmodules`` (the authority on provenance) does not know
+    where the build PUT the library, and the cache does not know which
+    directory is the checkout.  Measured: MYSTRAN declares
+    ``submodules/lapack`` in ``.gitmodules`` and builds LAPACK into
+    ``Binaries/lapack``, whose generated ``SRC/lapack_64_obj/*.f`` are 572
+    units of LAPACK's that the project does not own — a signal that knows only
+    the source dir reads them as the corpus's own.
+    """
     vendored: set[str] = set()
 
-    declared = gitmodules_paths(project_root) if project_root else []
-    if declared:
-        # Project-relative paths, matched as whole path segments because the
-        # protocol spells the same directory through the build's overlay
-        # (`submodules/lapack` becomes `src_overlay/submodules/lapack/...`).
+    tree = Path(tree_root).resolve()
+    prefixes: set[str] = set(gitmodules_paths(project_root)
+                             if project_root else [])
+    for d in subproject_roots(build, tree_root):
+        try:
+            rel = Path(d).relative_to(tree).as_posix()
+        except ValueError:
+            continue              # outside the tree: not ours to map
+        if rel:
+            prefixes.add(rel)
+    prefixes = {p.strip('/') for p in prefixes if p.strip('/')}
+    if prefixes:
+        # Whole path segments, because the protocol spells the same directory
+        # through the build's overlay (`submodules/lapack` becomes
+        # `src_overlay/submodules/lapack/...`).
         for e in proto.compilation:
             seg = f'/{e.stem}/'
-            if any(f'/{d}/' in seg for d in declared):
+            if any(f'/{p}/' in seg for p in prefixes):
                 vendored.add(e.stem)
-    else:
-        tree = Path(tree_root).resolve()
-        for d in subproject_roots(build, tree_root):
-            try:
-                rel = Path(d).relative_to(tree).as_posix()
-            except ValueError:
-                continue          # outside the tree: not ours to map
-            if rel:
-                vendored.update(
-                    e.stem for e in proto.compilation
-                    if e.stem == rel or e.stem.startswith(rel + '/'))
 
     if not vendored:
         return set()
@@ -1374,7 +1640,8 @@ def _vendored_stems(proto: Protocol, build: Path | str,
 
 
 
-def capture_tests(build: Path | str, tree_root: Path | str) -> list[dict]:
+def capture_tests(build: Path | str, tree_root: Path | str,
+                  corpus_root: Path | str | None = None) -> list[dict]:
     """The build's test registrations, through CTest's own JSON interface.
 
     A generated build must be runnable the way the project runs it, and for a
@@ -1419,9 +1686,10 @@ def capture_tests(build: Path | str, tree_root: Path | str) -> list[dict]:
         return []
 
     tree = Path(tree_root).resolve() if tree_root else build
+    corpus = Path(corpus_root).resolve() if corpus_root else None
 
     def _spell(value: str) -> str:
-        return escape_tree(str(value), tree)
+        return escape_roots(str(value), [(tree, TREE), (corpus, CORPUS)])
 
     out: list[dict] = []
     for t in payload.get('tests') or ():
@@ -1484,8 +1752,21 @@ def capture_support_files(tests: list[dict], build: Path | str,
         if dest_rel in seen or not src.is_file():
             return
         try:
-            data = src.read_text(encoding='utf-8', errors='replace')
+            raw = src.read_bytes()
         except OSError:
+            return
+        # BINARY content is not a support file.  These are captured as TEXT and
+        # embedded in the generated CMakeLists as a bracketed argument, and a
+        # NUL byte ends a bracket argument at CMake's lexer — so one binary
+        # (a `.gcda` coverage file, an in-source build product that landed in
+        # the tree) poisons the whole file with a parse error that names no
+        # cause.  A file the tests READ as DATA is readable without a decoder;
+        # only text can be re-materialised as CMake source.
+        if b'\x00' in raw:
+            return
+        try:
+            data = raw.decode('utf-8')
+        except UnicodeDecodeError:
             return
         seen[dest_rel] = {'path': dest_rel, 'content': data}
 
@@ -1521,6 +1802,7 @@ def extract_protocol(build_dir: Path | str, *,
                      work_root: Path | str | None = None,
                      verify: bool = True,
                      project_root: Path | str | None = None,
+                     corpus_folder: Path | str | None = None,
                      prepare: 'list[dict] | None' = None,
                      cfg: dict | None = None) -> Protocol:
     """Read a whole protocol out of *build_dir* and PROVE it, whoever built it.
@@ -1560,7 +1842,7 @@ def extract_protocol(build_dir: Path | str, *,
     that dropped them would build without them silently.
     """
     build = Path(build_dir).resolve()
-    proto = _read(build, tree_root, comment, project_root)
+    proto = _read(build, tree_root, comment, project_root, corpus_folder)
     # RECORD where this came from, as observed.  `${TREE}` is the BUILD tree
     # (see :func:`infer_tree_root`), and whether the build ran IN the source
     # tree or beside it changes where every generated source lands — so a
@@ -1579,13 +1861,15 @@ def extract_protocol(build_dir: Path | str, *,
     proto.prepare = capture_prepare(declared=prepare)
     if not verify:
         return proto
-    _prove(proto, build, tree_root, work_root)
+    _prove(proto, build, tree_root, work_root, project_root=project_root,
+           corpus_folder=corpus_folder)
     return proto
 
 
 def _read(build: Path, tree_root: Path | str | None,
           comment: str,
-          project_root: Path | str | None = None) -> Protocol:
+          project_root: Path | str | None = None,
+          corpus_folder: Path | str | None = None) -> Protocol:
     """The protocol, from whichever way this tree can be read.
 
     Two shapes are read here and they are the same shape: ASK THE BUILD
@@ -1595,12 +1879,14 @@ def _read(build: Path, tree_root: Path | str | None,
     both are the one question, asked of whichever tool the tree offers.
     """
     if _is_ninja_tree(build):
-        return _read_ninja(build, tree_root, comment, project_root)
+        return _read_ninja(build, tree_root, comment, project_root,
+                           corpus_folder)
     from .make_extract import extract_make_protocol, make_directories
     if make_directories(build):
         try:
             return extract_make_protocol(
-                build, tree_root=tree_root or build, comment=comment)
+                build, tree_root=tree_root or build, comment=comment,
+                project_root=project_root, corpus_folder=corpus_folder)
         except ExtractionError as exc:
             # The backend CLAIMED the tree (it holds a Makefile) and then could
             # not read it.  When the tree is a generated Makefile from another
@@ -1664,11 +1950,22 @@ def _what_the_tree_is(build: Path) -> str:
 
 def _read_ninja(build: Path, tree_root: Path | str | None,
                 comment: str,
-                project_root: Path | str | None = None) -> Protocol:
+                project_root: Path | str | None = None,
+                corpus_folder: Path | str | None = None) -> Protocol:
     """The protocol of a ninja or CMake build tree."""
     root = (Path(tree_root).resolve() if tree_root
             else infer_tree_root(build))
     tc = Toolchain(build=build, root=root)
+    # What `${CORPUS}` will denote: the corpus's own FOLDER, the one the
+    # protocol is written beside.  It is NOT the checkout -- a corpus's
+    # validation data may sit BESIDE the checkout (MYSTRAN's
+    # `MYSTRAN_Validation/`), and a plan naming it must travel too.  The
+    # checkout (`project_root`) is still needed for `.gitmodules`/`own_roots`;
+    # when no folder is given the checkout stands in, which is the common
+    # single-directory case.
+    anchor = corpus_folder if corpus_folder is not None else project_root
+    if anchor is not None:
+        tc.corpus_root = Path(anchor).resolve()
     # The SECOND tree, when the build has one.  A build spans two trees
     # whenever the corpus's sources live outside the build tree, and each
     # file's identity must be measured from its own: measuring LAPACK's
@@ -1705,19 +2002,19 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
             produced.add(str(tc.to_abs(path)))
     tc.produced = frozenset(produced)
     generated = _generated(tc)
-    entries, by_object = _units(tc)
+    entries, by_object, obj_norm = _units(tc)
     proto = Protocol(
         compilation=entries,
-        products=_products(tc, by_object),
+        products=_products(tc, entries, by_object, obj_norm),
         generated_inputs=generated,
-        comment=comment or f'onboarded from {build}',
+        comment=comment or 'onboarded from ' + tc.in_tree_space(build),
     )
     # WHICH units are the corpus's own is a fact about the project, and the
     # project states it: the build's cache names every sub-project it pulled
     # in.  Recorded here so that every consumer reads ONE answer instead of
     # re-deriving one from a config field; see :func:`own_roots_for`.
     proto.own_roots = own_roots_for(proto, build, root, project_root)
-    proto.tests = capture_tests(build, root)
+    proto.tests = capture_tests(build, root, tc.corpus_root)
     proto.support_files = capture_support_files(proto.tests, build, root)
     return proto
 
@@ -1728,6 +2025,7 @@ def extract_and_prove(build_dir: Path | str, *,
                       work_root: Path | str | None = None,
                       jobs: int = 8,
                       project_root: Path | str | None = None,
+                      corpus_folder: Path | str | None = None,
                       ) -> tuple[Protocol, 'CheckReport']:
     """Extract, prove, and hand back BOTH the protocol and the evidence.
 
@@ -1738,15 +2036,20 @@ def extract_and_prove(build_dir: Path | str, *,
     needs the report itself.
     """
     build = Path(build_dir).resolve()
-    proto = _read(build, tree_root, comment, project_root)
+    proto = _read(build, tree_root, comment, project_root, corpus_folder)
     work = (Path(work_root).resolve() if work_root
             else build.parent / '.selfcheck')
-    report = _prove(proto, build, tree_root, work, jobs=jobs)
+    report = _prove(proto, build, tree_root, work,
+                    project_root=project_root, corpus_folder=corpus_folder,
+                    jobs=jobs)
     return proto, report
 
 
 def _prove(proto: Protocol, build: Path, tree_root: Path | str | None,
-           work_root: Path | str | None, *, jobs: int = 8) -> 'CheckReport':
+           work_root: Path | str | None, *,
+           project_root: Path | str | None = None,
+           corpus_folder: Path | str | None = None,
+           jobs: int = 8) -> 'CheckReport':
     """Rebuild from *proto* and refuse it if the rebuild does not match.
 
     Refusing is the whole point.  A protocol is what every later build is
@@ -1767,7 +2070,10 @@ def _prove(proto: Protocol, build: Path, tree_root: Path | str | None,
     work = (Path(work_root).resolve() if work_root
             else build.parent / '.selfcheck')
     report = self_check(proto, tree=root, reference_tree=root,
-                        work_root=work, jobs=jobs)
+                        work_root=work, corpus=(corpus_folder
+                                                if corpus_folder is not None
+                                                else project_root),
+                        jobs=jobs)
     if not report.ok:
         raise ExtractionError(
             f'the protocol was extracted but did NOT rebuild the project, '
@@ -1859,7 +2165,8 @@ def capture_verification(proto: Protocol, build: Path | str,
                          tree_root: Path | str,
                          project_root: Path | str | None = None,
                          declaration: Path | str | None = None,
-                         facts: Path | str | dict | None = None) -> dict:
+                         facts: Path | str | dict | None = None,
+                         corpus_folder: Path | str | None = None) -> dict:
     """How this project declares that a run of it was CORRECT.
 
     The build half of onboarding asks the build system what it would do; this
@@ -1898,14 +2205,16 @@ def capture_verification(proto: Protocol, build: Path | str,
     if isinstance(facts, (str, Path)):
         facts = json.loads(Path(facts).read_text(encoding='utf-8'))
     if proto.tests:
-        return _verification_from_registry(proto, build, root, rules)
+        return _verification_from_registry(proto, build, root, rules,
+                                           corpus_folder)
     found = _locate(proj, (_find_case_lists, _find_case_dirs))
     if found is not None:
         if found.is_dir():
             return _verification_from_case_dirs(proto, found, build, root,
-                                                rules, proj, facts)
+                                                rules, proj, facts,
+                                                corpus_folder)
         return _verification_from_case_list(proto, found, build, root,
-                                            rules, facts)
+                                            rules, facts, corpus_folder)
     raise ValueError(
         f'{proj} declares no way to verify a run: no registered tests, no '
         f'case list ({" / ".join(_CASE_LIST_NAMES)}), and no per-case '
@@ -1928,6 +2237,59 @@ def _tree_spelling(path: Path, root: Path) -> str:
     return f'${{TREE}}/{rel}' if str(rel) != '.' else '${TREE}'
 
 
+def _repl_spelling(operand: str, root: Path) -> str:
+    """A directory operand, already lifted out of a recorded command.
+
+    The operand has passed through ``in_tree_space_cmd``, so it is EITHER
+    already a placeholder path (``${TREE}/...`` / ``${CORPUS}/...``) or a
+    path outside every anchor.  The first kind is already in the protocol's
+    own space and is kept verbatim: running it through ``Path().resolve()``
+    would treat ``${CORPUS}`` as a literal directory, prepend the extraction
+    cwd, and produce a path that is neither (measured: MYSTRAN/LAPACK
+    ``-J`` operand yielding ``<cwd>/${CORPUS}/.../build/SRC``).  Only a
+    plain path is re-spelled, and a plain path outside *root* stays absolute.
+    """
+    if operand.startswith('${'):
+        return operand
+    return _tree_spelling(Path(operand), root)
+
+
+def _corpus_spelling(path: Path, corpus: Path) -> str:
+    """*path* spelled against ``${CORPUS}`` when it is under it, else absolute.
+
+    The same two spellings for the corpus anchor: a file the corpus SHIPS
+    (a resource, a program config) travels with the checkout the protocol
+    sits beside, so spelling it absolute would pin the plan to one machine
+    for no gain.  Anything outside the corpus is not the corpus's to move and
+    stays as it stands.
+    """
+    path = Path(path).resolve()
+    try:
+        rel = path.relative_to(Path(corpus).resolve())
+    except ValueError:
+        return str(path)
+    return f'${{CORPUS}}/{rel}' if str(rel) != '.' else '${CORPUS}'
+
+
+def _tree_or_corpus_spelling(path: Path, root: Path,
+                             corpus: Path | None) -> str:
+    """*path* spelled against ``${TREE}`` first, then ``${CORPUS}``, else absolute.
+
+    The plan's one speller, for the plan's own reason: a path under the tree
+    travels with the build; one under the corpus checkout travels with the
+    corpus; one outside both does not move.  TREE is tried FIRST because an
+    out-of-source corpus can have its build tree INSIDE the corpus (so a
+    build path is under both and belongs to the build), and because the order
+    is what makes the answer unambiguous rather than a coin toss.
+    """
+    spelled = _tree_spelling(path, root)
+    if not spelled.startswith('${TREE}'):
+        corpus_spelled = _corpus_spelling(path, corpus) if corpus else spelled
+        if corpus_spelled != spelled:
+            return corpus_spelled
+    return spelled
+
+
 def _rule_sections(rules: dict | None) -> list[str]:
     """The report's sections, as the corpus's own reader names them.
 
@@ -1940,7 +2302,8 @@ def _rule_sections(rules: dict | None) -> list[str]:
 
 def _verification_from_registry(proto: Protocol, build: Path,
                                 root: Path,
-                                rules: dict | None = None) -> dict:
+                                rules: dict | None = None,
+                                corpus_folder: Path | None = None) -> dict:
     """A suite the build system runs: a tree, self-verifying, no golden."""
     # The width the corpus measured at, when it declared one.  It is a corpus
     # fact, not a harness constant: the drivers are CPU-bound, so a run at a
@@ -2007,7 +2370,8 @@ def _verification_from_registry(proto: Protocol, build: Path,
         'provenance': ('the reference build itself reported a clean run; '
                        'there is no stored golden, so this judges stability '
                        'against the corpus\'s own self-check tables'),
-        'comment': f'captured from {build}',
+        'comment': 'captured from '
+                   + _tree_or_corpus_spelling(build, root, corpus_folder),
     }
 
 
@@ -2312,7 +2676,8 @@ def _deck_root(cases_file: Path, decks: list[str]) -> Path:
 def _verification_from_case_list(proto: Protocol, cases_file: Path,
                                  build: Path, root: Path,
                                  rules: dict | None = None,
-                                 facts: dict | None = None) -> dict:
+                                 facts: dict | None = None,
+                                 corpus_folder: Path | None = None) -> dict:
     """A case list: per-deck runs, each judged against the reference's output.
 
     The paths MIRROR the deck's own relative path, which is what the corpus
@@ -2340,8 +2705,10 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
         'target': {'kind': 'product', 'product': product,
                    'dirs': _target_dirs(proto)},
         'cases': {'kind': 'case_list',
-                  'root': _tree_spelling(proj_root, root),
-                  'deck_root': _tree_spelling(decks_root, root),
+                  'root': _tree_or_corpus_spelling(proj_root, root,
+                                                   corpus_folder),
+                  'deck_root': _tree_or_corpus_spelling(decks_root, root,
+                                                        corpus_folder),
                   'files': [cases_file.name],
                   'include': {'directive': 'INCLUDE', 'resolve': 'relative'},
                   'record': _record_layout(sample)},
@@ -2367,7 +2734,8 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
                        'corpus also ships per-quantity criteria, which are '
                        'declared in cases.record and are its only external '
                        'truth'),
-        'comment': f'captured from {cases_file}',
+        'comment': 'captured from '
+                   + _tree_or_corpus_spelling(cases_file, root, corpus_folder),
     }
 
 
@@ -2554,7 +2922,8 @@ def _staging_facts(facts: dict | None) -> dict:
 
 
 def _staging_for(proj: Path, case_dir: Path, root: Path,
-                 facts: dict | None = None) -> list[dict]:
+                 facts: dict | None = None,
+                 corpus_folder: Path | None = None) -> list[dict]:
     """The preparation ops the corpus's declaration calls for.
 
     The SEARCH is generic — the corpus's own tree says where the resources
@@ -2579,7 +2948,8 @@ def _staging_for(proj: Path, case_dir: Path, root: Path,
                 f'its tree does not have under {proj} — a program that looks '
                 f'for it cannot run.')
         ops.append({'op': 'symlink', 'link': '{home}/' + resource,
-                    'target': str(found[0].resolve())})
+                    'target': _corpus_spelling(found[0],
+                                               corpus_folder or proj)})
     scratch = spec.get('scratch_subdir')
     if scratch:
         # Named per case, so two cases cannot share one program's
@@ -2601,9 +2971,12 @@ def _staging_for(proj: Path, case_dir: Path, root: Path,
                 f'does not have under {proj}')
     if config_env:
         ops.append({'op': 'env', 'name': config_env,
-                    'value': str(configs[0].resolve())})
+                    'value': _corpus_spelling(configs[0],
+                                              corpus_folder or proj)})
     if spec.get('substitutions'):
-        ops.append({'op': 'substitute', 'from': str(configs[0]),
+        ops.append({'op': 'substitute',
+                    'from': _corpus_spelling(configs[0],
+                                             corpus_folder or proj),
                     'to': '{work}/' + configs[0].name, 'required': True,
                     'replace': spec['substitutions']})
     for name, value in sorted((spec.get('env') or {}).items()):
@@ -2645,7 +3018,8 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                                  build: Path, root: Path,
                                  rules: dict | None = None,
                                  proj_root_of: Path | None = None,
-                                 facts: dict | None = None) -> dict:
+                                 facts: dict | None = None,
+                                 corpus_folder: Path | None = None) -> dict:
     """One directory per case, staged whole.
 
     The directory is staged rather than the input alone, because a case's
@@ -2682,7 +3056,8 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
         'target': {'kind': 'product', 'product': product,
                    'dirs': _target_dirs(proto)},
         'cases': {'kind': 'one_per_dir',
-                  'root': _tree_spelling(case_dir, root),
+                  'root': _tree_or_corpus_spelling(case_dir, root,
+                                                   corpus_folder),
                   'exclude': exclude,
                   'id': {'from': 'dirname'},
                   'input': {'name': name_t, 'id_spelling': spelling},
@@ -2693,7 +3068,8 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
         # The corpus's own preparation, read from its tree: what the program
         # needs in order to RUN.  Captured rather than assumed — measured
         # without it, the program exits 0 and writes NOTHING.
-        'staging': _staging_for(proj_root_of, case_dir, root, facts),
+        'staging': _staging_for(proj_root_of, case_dir, root, facts,
+                                corpus_folder),
         'run': {'kind': 'process',
                 'argv': ['{target}', '{input.name}'], 'cwd': '{work}',
                 'exit_accept': [0, 2], 'case_timeout_s': 300},
@@ -2725,7 +3101,8 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
         'provenance': ('the golden is the reference build run through this '
                        'same plan, so an agreement proves stability, not '
                        'correctness — the corpus ships no reference output'),
-        'comment': f'captured from {case_dir}',
+        'comment': 'captured from '
+                   + _tree_or_corpus_spelling(case_dir, root, corpus_folder),
     }
 
 

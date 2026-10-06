@@ -45,7 +45,8 @@ def _target(plan, build_dir: Path, exe: Path | None) -> Path | None:
 def _plan_and_env(build_dir: Path, origin: Path | None,
                   exe: Path | None = None,
                   protocol: Path | None = None,
-                  tree: Path | None = None):
+                  tree: Path | None = None,
+                  corpus: Path | None = None):
     from alcorpora.verification_plan import VerificationPlan
     plan = VerificationPlan.load(build_dir / PLAN_NAME)
     # WHERE the protocol is, and where the run's roots are, are the PLAN's to
@@ -62,8 +63,13 @@ def _plan_and_env(build_dir: Path, origin: Path | None,
     # do.  `--tree` names it; the default is the build directory, which is
     # right for a plan run in the tree it was captured from.
     tree_dir = Path(tree).resolve() if tree else build_dir
+    # `${CORPUS}` is the corpus checkout the plan/protocol sit beside -- what
+    # a shipped resource is spelled against.  Like `--tree` it belongs to the
+    # RUN, because the same plan is run against a different checkout.
+    corpus_dir = Path(corpus).resolve() if corpus else None
     cfg = {'target_dir': str(build_dir), 'tree_root': str(tree_dir),
-           'protocol': str(proto), '_config_dir': build_dir}
+           'protocol': str(proto), '_config_dir': build_dir,
+           'corpus_root': str(corpus_dir) if corpus_dir else None}
     env = reference.plan_env(plan, build_dir, cfg,
                          origin_dir=origin or build_dir / 'origin_release',
                          exe_path=_target(plan, tree_dir, exe))
@@ -126,6 +132,11 @@ def main(argv: list[str] | None = None) -> int:
                         'A plan is written once and run against a build '
                         'somewhere, so this belongs to the run (default: the '
                         'build directory)')
+    p.add_argument('--corpus', type=Path, default=None,
+                   help='the corpus checkout the plan sits beside — what its '
+                        '${CORPUS} means. A shipped resource is spelled '
+                        'against it, so it belongs to the RUN (default: none, '
+                        'which refuses a plan that carries ${CORPUS})')
     p.add_argument('--exe', '-x', type=Path, default=None,
                    help='the binary under test (default: <build>/curr/bin/'
                         '<product>, then <build>/bin/<product>)')
@@ -142,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     plan, env = _plan_and_env(build_dir, args.origin, args.exe, args.protocol,
-                              args.tree)
+                              args.tree, args.corpus)
     # `-j` is a DELIBERATE override for an experiment.  Without it the width
     # stays whatever the plan declares, because a suite's width is part of its
     # measurement — re-deriving it from the core count here would discard the

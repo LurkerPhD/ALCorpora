@@ -139,6 +139,11 @@ def plan_env(plan, build_dir: Path, cfg: dict,
         target=target, tree=build_dir,
         origin=Path(origin_dir) if origin_dir else Path(cfg['target_dir']),
         results=build_dir / RESULTS_DIR,
+        # What `${CORPUS}` means: the corpus checkout the plan/protocol sit
+        # beside.  Declared by the config like every other root, so a plan
+        # whose staging names a shipped file resolves it wherever the corpus
+        # is, instead of at the machine that captured it.
+        corpus=(Path(cfg['corpus_root']) if cfg.get('corpus_root') else None),
         # The MEASUREMENT width, not the build policy.  A suite corpus's width
         # is part of its measurement — its drivers are CPU-bound and contend,
         # so a baseline recorded at one width and compared against a run at
@@ -293,16 +298,22 @@ def save_origin(results_dir: Path, origin_dir: Path, cfg: dict | None = None,
     return suite.ensure_reference(plan, env)
 
 
-def _ensure_origin_from_plan(ctx, build_dir: Path, exe_path: Path,
+def _ensure_origin_from_plan(ctx, build_dir: Path,
                              origin_dir: Path) -> bool:
     """Capture the reference's own output, by running the plan ONCE.
 
     The plan's `ensure_reference` is both the run and the capture, so the
     verdict and the goldens come from the same execution.  A reference run
     that is not green captures nothing — by construction, not by a guard.
+
+    No target is passed IN: the plan resolves its own (a ``product`` corpus
+    names where its product sits, a ``tree`` corpus names its registrations'
+    directory).  Handing it a ``<tree>/bin/<name>`` convention would override
+    that, and for a tree corpus — no single product — that path does not
+    exist.
     """
     plan = load_plan(ctx.cfg or {})
-    env = plan_env(plan, build_dir, ctx.cfg or {}, origin_dir, exe_path)
+    env = plan_env(plan, build_dir, ctx.cfg or {}, origin_dir)
     _t0 = time.monotonic()
     n = suite.ensure_reference(plan, env)
     log.action(f"benchmark OK — {time.monotonic() - _t0:.3f}s (wall)",
@@ -313,13 +324,15 @@ def _ensure_origin_from_plan(ctx, build_dir: Path, exe_path: Path,
         return False
     # Keep the origin EXECUTABLE with the baseline: the pure-Fortran binary
     # beside the goldens is what regression/perf tooling compares against.
-    # Nothing to do when the build happened IN the origin — which is the
-    # normal case, and where a copy would be the file copying onto itself
-    # (`SameFileError`, measured).
-    dst = origin_dir / 'bin' / exe_path.name
-    if exe_path.is_file() and not dst.exists():
+    # The target the PLAN resolved is the one to keep, and only when it is a
+    # FILE — a tree corpus's target is a directory.  Nothing to do when the
+    # build happened IN the origin — which is the normal case, and where a
+    # copy would be the file copying onto itself (`SameFileError`, measured).
+    target = Path(env.target)
+    dst = origin_dir / 'bin' / target.name
+    if target.is_file() and not dst.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(exe_path), str(dst))
+        shutil.copy2(str(target), str(dst))
     log.action(f"origin ready — {n} goldens captured", action=Action.OK)
     return True
 
@@ -403,7 +416,7 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     # calling `run_benchmark_suite` here as well ran the whole suite TWICE —
     # once for a verdict nothing consumes, once for the goldens.
     if load_plan(ctx.cfg or {}) is not None:
-        return _ensure_origin_from_plan(ctx, build_dir, exe_path, origin_dir)
+        return _ensure_origin_from_plan(ctx, build_dir, origin_dir)
     _bench_t0 = time.monotonic()
     bench_output, bench_ok = run_benchmark_suite(
         exe_path, timeout=timeout, cfg=ctx.cfg,

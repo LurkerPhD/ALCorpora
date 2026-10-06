@@ -34,3 +34,4 @@ regress.sh
 # reduces a benchmark folder to its checkout — does not remove them.
 .corpus-012/
 .corpus-013/
+.corpus-017/

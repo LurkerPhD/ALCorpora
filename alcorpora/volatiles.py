@@ -38,7 +38,21 @@ from pathlib import Path
 #: mechanism became TWO shapes and neither matched the line the other saw.
 #: Eating the run puts the padding on the number's side of the boundary, where
 #: it belongs, and the two collapse to one shape.
+#: An absolute PATH is run-dependent the same way a number is, and is masked to
+#: its OWN mark.  A program handed a scratch/tree root prints it in its report
+#: (`NASTRANHOME` -> `.../NASINFO`), so two runs that differ only in WHERE they
+#: ran print a DIFFERENT line — and that line is invisible to a comparison
+#: unless it is named.  Masking the path to `@` (distinct from a number's `#`)
+#: lets the rule measured here match the SAME line in ANOTHER tree; leaving the
+#: path as text froze one run's path into the regex, which then matched
+#: nothing outside the tree it was measured in.  Only a path at a token
+#: boundary (preceded by whitespace or the line's start) is masked — `X/Y` is a
+#: division, not a path.
+_PATH_MARK = '@'
+_PATH_RE = re.compile(r'(?<!\S)/(?:[^\s/]+/)*[^\s/]*')
+
 _MASKS = (
+    (_PATH_RE, _PATH_MARK),
     (re.compile(r'\s*\d+\.\d*[eEdD][-+]?\d+'), '#'),
     (re.compile(r'\s*\d+\.\d+'), '#'),
     (re.compile(r'\s*\d+'), '#'),
@@ -87,6 +101,11 @@ _SHAPE_NUMBER_RE = r'[\d.]+(?:[eEdD][-+]?\d+)?'
 #: measured on.
 _SHAPE_NUMBER_SEP = r'\s*' + _SHAPE_NUMBER_RE + r'\s*'
 
+#: What replaces a `@`: an absolute path — a `/` and the non-space run after
+#: it.  It matches the line in the tree the rule is USED in, not only the tree
+#: it was measured in, which is the whole point of masking the path.
+_SHAPE_PATH_SEP = r'\s*/[^\s]*\s*'
+
 
 def _literal_as_regex(piece: str) -> str:
     """*piece* as regex source: its text literal, its space runs flexible.
@@ -107,14 +126,19 @@ def _literal_as_regex(piece: str) -> str:
 def drop_pattern(shape: str) -> str:
     """A `drop` regex matching a line of exactly this SHAPE.
 
-    A measured shape (``shape_of`` output — numbers replaced by `#`,
-    whitespace collapsed) becomes regex source by escaping its literal text
-    and putting a number-matcher where each `#` stood.  It is anchored, so it
-    matches the lines this shape names and not a longer line that merely
-    begins the same way.
+    A measured shape (``shape_of`` output — numbers replaced by `#`, absolute
+    paths by `@`, whitespace collapsed) becomes regex source by escaping its
+    literal text, putting a number-matcher where each `#` stood, and a
+    path-matcher where each `@` stood.  It is anchored, so it matches the
+    lines this shape names and not a longer line that merely begins the same
+    way.
     """
-    parts = shape.split('#')
-    body = _SHAPE_NUMBER_SEP.join(_literal_as_regex(p) for p in parts)
+    parts = re.split(r'([#@])', shape)
+    body = ''.join(
+        _SHAPE_NUMBER_SEP if p == '#' else
+        _SHAPE_PATH_SEP if p == _PATH_MARK else
+        _literal_as_regex(p)
+        for p in parts if p)
     return f'^\\s*{body}\\s*$'
 
 
@@ -399,44 +423,67 @@ def uncovered(root_a: Path, root_b: Path, modes: tuple,
 def capture_twice(plan, env, work_root: Path, *, shift_date: bool = False):
     """Run the REFERENCE through *plan* twice; return the two golden roots.
 
-    The second run happens under a shifted `TZ` when *shift_date* is asked
-    for, which is what makes calendar-derived lines move.  The environment
-    reaches the child because `suite._run_process` runs it as
+    Two things vary between the runs, and each exposes a dimension a line can
+    depend on:
+
+    * `TZ`, when *shift_date* is asked for, which moves calendar-derived lines;
+    * the run's `home` — the scratch/tree root the plan stages into and a
+      program prints back — which moves PATH-dependent lines.  Without this a
+      line echoing the run's own path agrees on both sides (both ran in the
+      same tree), is measured as stable, and is left OUT of the drops; every
+      case then fails when the plan is later run against a DIFFERENT tree
+      (measured: NASTRAN-95's `NASINFO` line, 132/132).
+
+    The two homes are INDEPENDENT temp dirs, not two subdirs of one root: many
+    reports print their path in a FIXED-WIDTH field that truncates (NASTRAN's
+    is 44 chars), so two homes sharing a long prefix print the SAME truncated
+    text and the line never moves.  Independent short roots differ within the
+    first few characters, which survives any truncation a report may apply.
+
+    The environment reaches the child because `suite._run_process` runs it as
     ``{**os.environ, **case.env}`` — so setting `TZ` here is enough, and no
-    part of the runner needs to know this exists.
+    part of the runner needs to know this exists.  `home` reaches the plan
+    through `suite._bindings`' `{home}`.
 
     Returns ``(root_a, root_b)``, the two runs' captured outputs.
     """
     import dataclasses
     import os
     import shutil
+    import tempfile
     from alcorpora.verify import suite as suite_mod
 
     work_root = Path(work_root)
+    # Two homes that differ at the FIRST characters (see the docstring).
+    homes = [Path(tempfile.mkdtemp(prefix=f'f2cvol{i}-')) for i in (0, 1)]
     roots = []
-    for i, shift in enumerate((False, shift_date)):
-        dest = work_root / f'ref_{i}'
-        if dest.exists():
-            shutil.rmtree(dest)
-        sub = dataclasses.replace(env, origin=dest)
-        saved = None
-        if shift:
-            changed = clock_shifted()
-            saved = {k: os.environ.get(k) for k in changed}
-            os.environ.update(changed)
-        try:
-            n = suite_mod.ensure_reference(plan, sub)
-        finally:
-            if saved is not None:
-                for k, v in saved.items():
-                    if v is None:
-                        os.environ.pop(k, None)
-                    else:
-                        os.environ[k] = v
-        if n == 0:
-            raise RuntimeError(
-                f'reference run {i} captured nothing — the plan did not run')
-        roots.append(dest)
+    try:
+        for i, shift in enumerate((False, shift_date)):
+            dest = work_root / f'ref_{i}'
+            if dest.exists():
+                shutil.rmtree(dest)
+            sub = dataclasses.replace(env, origin=dest, home=homes[i])
+            saved = None
+            if shift:
+                changed = clock_shifted()
+                saved = {k: os.environ.get(k) for k in changed}
+                os.environ.update(changed)
+            try:
+                n = suite_mod.ensure_reference(plan, sub)
+            finally:
+                if saved is not None:
+                    for k, v in saved.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+            if n == 0:
+                raise RuntimeError(
+                    f'reference run {i} captured nothing — the plan did not run')
+            roots.append(dest)
+    finally:
+        for h in homes:
+            shutil.rmtree(h, ignore_errors=True)
     return roots[0], roots[1]
 
 
