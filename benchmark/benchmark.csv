@@ -18,3 +18,4 @@ number,name,language,build_system,verification,native,build_protocol_a,verify_on
 017,toml-f,fortran,CMake+Ninja,ctest (6 tests),yes,yes,yes,yes,PASS,22k LOC; 8 products replayed in A; 6/6 on the project and on the replay
 018,arpack-ng,fortran,CMake+Ninja,ctest (10 tests),yes,yes,yes,yes,PASS,147k LOC; BLAS/LAPACK declared (no dev symlinks on this box); 11 products replayed in A; 10/10 on the project and on the replay
 019,libxc,cpp,CMake+Ninja,ctest (23 tests),yes,yes,yes,yes,PASS,"flow admitted it UNAIDED (default configure/build/test, no seam); 11 products replayed in A; 23/23 on the project and on the replay"
+020,test-drive,fortran,,,yes,yes,yes,yes,PASS,
