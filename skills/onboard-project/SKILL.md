@@ -85,6 +85,12 @@ because neither is discoverable from the file alone:
   does the corpus merely contain it. Every record point asks that one
   question, so a path cannot come out spelled one way in a unit's command and
   another in a test registration. A bare `$` is refused.
+* **a product is reachable by more than the file it wrote.** A shared library
+  is made with a versioned name and then linked to again under its SONAME and
+  its unsuffixed name — links the build system creates as its own edges, so
+  the recorded link `command` does not contain them. They are recorded
+  (`links`) and the replay makes them; without that an executable asking the
+  loader for `libx.so.2` finds only `libx.so.2.1.0` beside it.
 
 ## Procedure
 

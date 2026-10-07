@@ -313,12 +313,33 @@ class Product:
     #: units and died archiving the one library, against a path that existed
     #: in neither tree.
     rspfiles: tuple[str, ...] = ()
+    #: OTHER NAMES the same product is reachable by, as links to it.
+    #:
+    #: A build does not make a shared library under one name.  The file it
+    #: writes carries a version (``libx.so.4.0.3``), the loader looks the
+    #: library up by the SONAME the link line gave it (``libx.so.4``), and
+    #: the linker looks it up by the unsuffixed name (``libx.so``) — so the
+    #: build system also creates the links, as separate edges of its own.
+    #:
+    #: Those edges are not the link command, so a replay that records the
+    #: link command alone makes ONE name.  It went unnoticed while an
+    #: executable's recorded rpath pointed at the CAPTURE tree's library
+    #: directory, where the capture build had already made every name; the
+    #: moment that rpath is spelled against the replay's own tree (which is
+    #: where its library is), the run dies with
+    #: ``error while loading shared libraries: libx.so.4: cannot open shared
+    #: object file`` — naming neither the link nor the missing name.
+    #:
+    #: Each entry is the link's own path, spelled like every other path;
+    #: :attr:`output` is what it points at.  EMPTY means no such link was
+    #: observed, and a consumer makes none.
+    links: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         out: dict = {'output': self.output, 'kind': self.kind}
         if self.shared:
             out['shared'] = True
-        for k in ('stems', 'object_ids', 'libs', 'flags'):
+        for k in ('stems', 'object_ids', 'libs', 'flags', 'links'):
             v = getattr(self, k)
             if v:
                 out[k] = list(v)
@@ -354,7 +375,8 @@ class Product:
                    flags=tuple(d.get('flags') or ()),
                    command=d.get('command') or '',
                    directory=d.get('directory') or '',
-                   rspfiles=tuple(d.get('rspfiles') or ()))
+                   rspfiles=tuple(d.get('rspfiles') or ()),
+                   links=tuple(d.get('links') or ()))
 
 
 #: The keys the `build` section may carry.  All are OPTIONAL: a project
@@ -680,10 +702,15 @@ class Protocol:
 
         defined = {e.stem for e in self.compilation}
         for i, p in enumerate(self.products):
-            for name in ('output',):
-                why = check_tree_invariant(getattr(p, name))
+            # `links` too: they are PATHS a replay will create, so a bare
+            # `$` in one is the same malformed-placeholder defect the
+            # product's own output would be.
+            for label, value in (('output', p.output),
+                                 *((f'links[{j}]', link)
+                                   for j, link in enumerate(p.links))):
+                why = check_tree_invariant(value)
                 if why:
-                    bad.append(f'products[{i}].{name}: {why}')
+                    bad.append(f'products[{i}].{label}: {why}')
             for m in p.stems:
                 if m not in defined:
                     bad.append(

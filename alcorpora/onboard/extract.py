@@ -1351,7 +1351,50 @@ def _products(tc: Toolchain, by_object: dict[str, str],
                 shlex.split(cmd_tok)[0][1:]
                 for cmd_tok in (command.split() if command else ())
                 if cmd_tok.startswith('@') and len(cmd_tok) > 1),
+            # The other NAMES this product is reachable by, as links to it —
+            # the loader's SONAME and the linker's unsuffixed name for a
+            # shared library (see `Product.links`).  Read off the FILESYSTEM
+            # rather than off the build's rule names: "a name that points at
+            # this file" is the fact, and it is the same fact in every build
+            # system, while the rule that made it is not.
+            #
+            # Spelled from the PRODUCT's own spelling rather than by
+            # resolving the link: resolving follows the link and returns the
+            # file it points at, which named the product itself and made the
+            # replay symlink a file to ITSELF (`Too many levels of symbolic
+            # links`).
+            links=tuple(sorted(_sibling_spelling(spelled_output, s)
+                               for s in _links_to(tc.to_abs(target)))),
         ))
+    return out
+
+
+def _sibling_spelling(spelled_product: str, link: Path) -> str:
+    """*link*'s spelling: its product's ROOT, plus the link's own name."""
+    head = spelled_product.rsplit('/', 1)[0] if '/' in spelled_product else ''
+    return f'{head}/{escape_tree(link.name)}' if head else escape_tree(link.name)
+
+
+def _links_to(target: Path) -> list[Path]:
+    """Every entry in *target*'s directory that is a SYMLINK to it.
+
+    One directory's worth of `scandir`, and only for a product.  A symlink
+    whose own target is another symlink in the same chain resolves to
+    *target* too, which is what makes this catch the whole chain
+    (``libx.so`` -> ``libx.so.4`` -> ``libx.so.4.0.3``) in one pass.
+    """
+    try:
+        real = Path(target).resolve()
+        entries = list(Path(target).parent.iterdir())
+    except OSError:
+        return []
+    out: list[Path] = []
+    for p in entries:
+        try:
+            if p.is_symlink() and p.resolve() == real:
+                out.append(p)
+        except OSError:
+            continue
     return out
 
 

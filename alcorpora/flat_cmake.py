@@ -330,6 +330,17 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
                 _product_command(prod, cwd, unit_objs, tree, corpus,
                                  member_langs=member_langs,
                                  link_driver=link_driver)))
+            # The OTHER NAMES the product is reachable by.  A build does not
+            # make a shared library under one name: the file carries a
+            # version, the loader looks it up by the record's SONAME, and
+            # the build system creates those links as edges of their own —
+            # edges the recorded link command does not contain.  Made HERE,
+            # after the link, because a link created before its target is a
+            # dangling name a parallel build may resolve as "absent".
+            for link in prod.links:
+                lines.append('  COMMAND "${CMAKE_COMMAND}" -E create_symlink '
+                             f'"{_cmake_string(out)}" '
+                             f'"{_cmake_string(_expand(link, tree, corpus))}"')
         for dep in dict.fromkeys(deps):
             lines.append(f'  DEPENDS "{_cmake_string(dep)}"')
         lines.append('  VERBATIM)')

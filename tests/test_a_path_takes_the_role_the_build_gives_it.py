@@ -227,3 +227,70 @@ def test_the_generated_build_registers_the_role_spelled_paths(tmp_path: Path):
     assert f'cd {gen}/{_BUILD} &&' in text, (
         'the `cd` target is the REPLAY tree, not the capture tree')
 
+
+# ── the product is reachable by MORE than its file name ───────
+
+def _shared_fixture(tmp_path: Path) -> Path:
+    """A build whose shared library has a versioned SONAME."""
+    root = tmp_path / 'soname'
+    root.mkdir(parents=True)
+    (root / 'lib.c').write_text('int sn_inc(int a) { return a + 1; }\n',
+                                encoding='utf-8')
+    (root / 'main.c').write_text(
+        'int sn_inc(int);\n'
+        'int main(void) { return sn_inc(41) == 42 ? 0 : 1; }\n',
+        encoding='utf-8')
+    (root / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.16)\n'
+        'project(soname C)\n'
+        'add_library(snlib SHARED lib.c)\n'
+        'set_target_properties(snlib PROPERTIES VERSION 2.4.1 SOVERSION 2)\n'
+        'add_executable(snmain main.c)\n'
+        'target_link_libraries(snmain snlib)\n',
+        encoding='utf-8')
+    build = root / _BUILD
+    for argv in (['cmake', '-S', str(root), '-B', str(build), '-G', 'Ninja'],
+                 ['cmake', '--build', str(build)]):
+        r = subprocess.run(argv, capture_output=True, text=True)
+        assert r.returncode == 0, f'{argv} failed:\n{r.stdout}\n{r.stderr}'
+    return root
+
+
+def test_a_shared_librarys_other_names_are_recorded(tmp_path: Path):
+    """The SONAME the loader looks up is a NAME of the product, not a file.
+
+    The build makes `libsnlib.so.2.4.1` and links TWO other names to it.  A
+    protocol that records only the file it wrote leaves a replay with one
+    name, and the executable — which asks the loader for the SONAME — dies
+    with `cannot open shared object file` on a library that is right there.
+    """
+    root = _shared_fixture(tmp_path)
+    proto = extract_protocol(root / _BUILD, tree_root=root, project_root=root,
+                             corpus_folder=root.parent, verify=False)
+    shared = [p for p in proto.products if p.output.endswith('.so.2.4.1')]
+    assert shared, [p.output for p in proto.products]
+    links = {Path(x).name for x in shared[0].links}
+    assert 'libsnlib.so.2' in links, links
+    assert 'libsnlib.so' in links, links
+
+
+def test_the_generated_build_makes_the_other_names(tmp_path: Path):
+    """And the replayed executable actually RUNS against them."""
+    root = _shared_fixture(tmp_path)
+    proto = extract_protocol(root / _BUILD, tree_root=root, project_root=root,
+                             corpus_folder=root.parent, verify=False)
+    gen = tmp_path / 'replay'
+    flat_cmake(proto, tree=gen, corpus=root.parent)
+    for argv in (['cmake', '-S', str(gen), '-B', str(gen / _BUILD),
+                  '-G', 'Ninja'],
+                 ['cmake', '--build', str(gen / _BUILD)]):
+        r = subprocess.run(argv, capture_output=True, text=True)
+        assert r.returncode == 0, f'{argv} failed:\n{r.stdout}\n{r.stderr}'
+    exe = gen / _BUILD / 'snmain'
+    assert exe.is_file(), f'the replay did not build {exe}'
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert run.returncode == 0, (
+        f'the replayed executable could not find its library:\n'
+        f'{run.stdout}{run.stderr}')
+
+
