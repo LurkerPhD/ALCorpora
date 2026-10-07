@@ -109,9 +109,7 @@ def flat_cmake(protocol: Protocol, *, tree: str | Path,
     # The response files, written where the commands that read them expect.
     # Every input on its own line, which is the format a generator uses and
     # the reason it exists: a command line too long to spell out.
-    by_stem: dict[str, list] = {}
-    for e in protocol.compilation:
-        by_stem.setdefault(e.stem, []).append(e)
+    by_stem, by_object = _entries_index(protocol.compilation, tree_s, corpus_s)
     for prod in protocol.products:
         cwd = _expand(prod.directory, tree, corpus) if prod.directory else tree
         for rsp in prod.rspfiles:
@@ -121,8 +119,13 @@ def flat_cmake(protocol: Protocol, *, tree: str | Path,
                 # the `@<path>` operand in it is.
                 rsp_path = Path(cwd) / rsp_path
             rsp_path.parent.mkdir(parents=True, exist_ok=True)
-            entries = [_unit_output(o, tree, corpus)
-                       for stem in prod.stems for o in by_stem.get(stem, ())]
+            # The file lists what the command links, which is the same
+            # member list the command's `@{objects}` expands from — not
+            # every object of every member stem, which for a source built
+            # twice would archive a copy the command never named.
+            entries = [_unit_output(o, tree_s, corpus_s) for o in
+                       _member_entries(prod, by_stem, by_object, tree_s,
+                                       corpus_s)]
             rsp_path.write_text('\n'.join(entries) + '\n', encoding='utf-8')
     return str(out)
 
@@ -228,9 +231,7 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     for e in selection.entries:
         for mod in e.provides:
             provider.setdefault(mod.casefold(), e.stem)
-    by_stem: dict[str, list[CompileEntry]] = {}
-    for e in selection.entries:
-        by_stem.setdefault(e.stem, []).append(e)
+    by_stem, by_object = _entries_index(selection.entries, tree, corpus)
     #: Every directory a replayed command RUNS in.  CMake turns a custom
     #: command's WORKING_DIRECTORY into a `cd` evaluated BEFORE the command's
     #: own `make_directory` can run, so an absent working directory fails the
@@ -289,16 +290,19 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         out = _expand(prod.output, tree, corpus)
         cwd = _expand(prod.directory, tree, corpus) if prod.directory else tree
         work_dirs.add(cwd)
-        unit_objs: list[str] = []
-        member_langs: list[str] = []
-        for stem in prod.stems:
-            for o in by_stem.get(stem, ()):
-                unit_objs.append(_unit_output(o, tree, corpus))
-                # A unit with no declared language is Fortran: that is the
-                # default this project is built around, and the protocol's
-                # own reading (`_has_fortran`).  The LINK consults this to
-                # decide whether the recorded Fortran runtime is still needed.
-                member_langs.append(o.language or 'fortran')
+        # The objects this product links, resolved from the units the build
+        # SELECTED: by the OBJECT identity the product records where it has
+        # one, else by its stems (see `_member_entries`).  Both the link line
+        # and the "is a member C++" decision read THIS list, so a product
+        # cannot be handed one unit's object and another unit's language.
+        members = _member_entries(prod, by_stem, by_object, tree, corpus)
+        unit_objs: list[str] = [_unit_output(o, tree, corpus)
+                                for o in members]
+        # A unit with no declared language is Fortran: that is the default
+        # this project is built around, and the protocol's own reading
+        # (`_has_fortran`).  The LINK consults this to decide whether the
+        # recorded Fortran runtime is still needed.
+        member_langs: list[str] = [o.language or 'fortran' for o in members]
         deps: list[str] = list(unit_objs)
         for lib in prod.libs:
             ref = _expand(lib, tree, corpus)
@@ -552,16 +556,72 @@ def _unit_output(e: CompileEntry, tree: str,
                  corpus: str | None = None) -> str:
     """The object the unit's own command writes, as an absolute path.
 
-    Read off the entry, not invented: the command's ``-o`` operand is
-    relative to the unit's ``directory`` (the same convention
-    compile_commands.json uses), so the path is ``directory/output``.  The
-    command is replayed verbatim in that directory, so this is exactly where
-    the object lands — no rewriting, and the link line's own relative
-    reference to it resolves the same way.
+    Read off the entry, not invented (see ``CompileEntry.object_identity``):
+    the path is resolved against the directory the command RUNS in and then
+    expanded, so the command replayed verbatim in that directory writes
+    exactly here — no rewriting, and the link line's own relative reference
+    to it resolves the same way.
     """
-    cwd = Path(_expand(e.directory, tree, corpus))
-    out = Path(_expand(e.output, tree, corpus))
-    return str(out if out.is_absolute() else cwd / out)
+    return _expand(e.object_identity() or e.directory, tree, corpus)
+
+
+def _entries_index(entries: Iterable[CompileEntry], tree: str,
+                   corpus: str | None = None
+                   ) -> tuple[dict[str, list[CompileEntry]],
+                              dict[str, CompileEntry]]:
+    """``(by_stem, by_object)`` over the units a build SELECTED.
+
+    Two indexes of ONE list, because a product's members are resolved twice:
+    by stem, which is how a unit is named, and by the OBJECT its own command
+    writes, which is the only thing that can say WHICH build of a source a
+    product links when the source is built more than once.
+    """
+    by_stem: dict[str, list[CompileEntry]] = {}
+    by_object: dict[str, CompileEntry] = {}
+    for e in entries:
+        by_stem.setdefault(e.stem, []).append(e)
+        ident = e.object_identity()
+        if ident:
+            by_object.setdefault(_object_key(_expand(ident, tree, corpus)), e)
+    return by_stem, by_object
+
+
+def _object_key(path: str) -> str:
+    """An object path as an IDENTITY.
+
+    Normalised, because a product's recorded object identity (spelled in the
+    protocol's ``${TREE}`` space) and the entry's (``directory`` + ``output``)
+    reach the same file by different routes — one name, so that a product's
+    recorded identity finds the unit that writes it.
+    """
+    return os.path.normpath(path)
+
+
+def _member_entries(prod, by_stem: dict[str, list[CompileEntry]],
+                    by_object: dict[str, CompileEntry], tree: str,
+                    corpus: str | None = None) -> list[CompileEntry]:
+    """The selected units a product's ``@{objects}`` expands to, in order.
+
+    A product that records WHICH object it links (``Product.object_ids``)
+    resolves each one to the unit whose own command writes it — that is what
+    hands a shared library its PIC object instead of the static library's
+    build of the same source, which the linker refuses.
+
+    A product that records none predates the field, and one object per stem
+    is what such a protocol has: the fallback is its ``stems``.  A recorded
+    object the selection no longer produces falls back the same way — a unit
+    whose form changed writes a different object now, and the stems are the
+    most a recorded identity can be resolved to.
+    """
+    if not prod.object_ids:
+        return [e for stem in prod.stems for e in by_stem.get(stem, ())]
+    members: list[CompileEntry] = []
+    for ident in prod.object_ids:
+        e = by_object.get(_object_key(_expand(ident, tree, corpus)))
+        if e is None:
+            return [e2 for stem in prod.stems for e2 in by_stem.get(stem, ())]
+        members.append(e)
+    return members
 
 
 def _expand(text: str, tree: str, corpus: str | None = None) -> str:

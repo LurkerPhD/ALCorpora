@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -157,6 +158,31 @@ class CompileEntry:
         import shlex
         return shlex.join(self.arguments)
 
+    def object_identity(self) -> str:
+        """The object this unit's own command writes, as ONE comparable name.
+
+        A unit's object is part of its identity, not a detail: a source the
+        build compiles twice with different flags is two units whose objects
+        cannot be substituted for each other.  ONE definition, because both
+        halves of the flow have to agree on it — the extractor records a
+        product's members by this name, and the generator resolves a product
+        back to the units that write them.
+
+        ``output`` is ``directory``-relative when it is spelled that way (the
+        convention compile_commands.json uses: the ``-o`` operand resolves
+        against the directory the command RUNS in) and ROOTED when it is
+        spelled with a root — an absolute path, or one of this protocol's own
+        ``${...}`` placeholders.  The same reading ``_norm_cmd`` applies to a
+        command's tokens, so an object is named one way everywhere.
+
+        Empty when the entry states no object at all.
+        """
+        if not self.output:
+            return ''
+        if self.output.startswith(('/', '$')) or not self.directory:
+            return os.path.normpath(self.output)
+        return os.path.normpath(f'{self.directory}/{self.output}')
+
     def to_json(self) -> dict:
         out: dict = {'directory': self.directory, 'file': self.file}
         if self.command:
@@ -243,6 +269,24 @@ class Product:
     #: it.  ``libs`` is the contrast that makes the naming matter — a library
     #: is a PATH, because it may be one we did not build and have no stem for.
     stems: tuple[str, ...] = ()
+    #: WHICH OBJECT of each member unit goes into this product, when more
+    #: than one exists — one identity per linked OBJECT, in the order the
+    #: command names them.
+    #:
+    #: A stem is the unit's identity but not a sufficient one for a link
+    #: line: a build may compile ONE source into SEVERAL objects, and when
+    #: those differ in a FLAG (PIC for a shared library against the static
+    #: library's plain build) they are different translation units that
+    #: cannot be substituted for each other.  ``stems`` alone then cannot
+    #: say which object this product links, and an expansion from stems
+    #: picks the wrong one — measured: the shared library's link line named
+    #: the objects no rule makes, and the link died with
+    #: ``ld: cannot find .../x.F90.o: No such file or directory``.
+    #:
+    #: EMPTY means the protocol predates this field, and a consumer falls
+    #: back to ``stems`` — one object per stem, which is what such a
+    #: protocol recorded.
+    object_ids: tuple[str, ...] = ()
     libs: tuple[str, ...] = ()
     driver: str = ''
     flags: tuple[str, ...] = ()
@@ -274,7 +318,7 @@ class Product:
         out: dict = {'output': self.output, 'kind': self.kind}
         if self.shared:
             out['shared'] = True
-        for k in ('stems', 'libs', 'flags'):
+        for k in ('stems', 'object_ids', 'libs', 'flags'):
             v = getattr(self, k)
             if v:
                 out[k] = list(v)
@@ -304,6 +348,7 @@ class Product:
                    stems=tuple(d.get('stems') or ())
                    + tuple(d.get('members') or ())
                    + tuple(d.get('objects') or ()),
+                   object_ids=tuple(d.get('object_ids') or ()),
                    libs=tuple(d.get('libs') or ()),
                    driver=d.get('driver') or '',
                    flags=tuple(d.get('flags') or ()),
@@ -590,23 +635,41 @@ class Protocol:
         """
         bad: list[str] = []
 
-        seen: dict[tuple, int] = {}
+        made: dict[tuple, list[tuple[str, tuple[str, str]]]] = {}
         for i, e in enumerate(self.compilation):
             for name in ('directory', 'command', 'file', 'output'):
                 why = check_tree_invariant(getattr(e, name))
                 if why:
                     bad.append(f'compilation[{i}].{name}: {why}')
-            # ONE UNIT PER (stem, language).  Two languages may share a stem —
-            # a Fortran module and the C it binds are distinct units — but two
-            # entries of the SAME language for one stem compile twice and
-            # archive under one name.
+            # ONE STEM PER LANGUAGE PER OBJECT.  Two languages may share a
+            # stem — a Fortran module and the C it binds are distinct units.
+            # What a stem may NOT do is name two units that the protocol
+            # cannot tell apart:
+            #
+            #   * the same source into the SAME object is one unit recorded
+            #     twice, and a build would make that object twice;
+            #   * two DIFFERENT sources are two units competing for one name,
+            #     and one of them is silently dropped when they archive.
+            #
+            # One source into TWO objects is neither.  A build that compiles
+            # it once for its static library and again, PIC, for its shared
+            # one has two commands and two objects for one source, neither of
+            # which can stand in for the other — the object is part of the
+            # unit's identity, and that is what `output` states.
             key = (e.stem, e.language or '')
-            if key in seen:
-                bad.append(
-                    f'compilation[{i}]: stem {e.stem!r} appears twice as '
-                    f'{key[1] or "?"} — two units of one language sharing a '
-                    f'stem compile twice and archive under one name')
-            seen[key] = i
+            for source, obj in made.get(key, ()):
+                if (e.directory, e.output) == obj:
+                    bad.append(
+                        f'compilation[{i}]: stem {e.stem!r} appears twice as '
+                        f'{key[1] or "?"} into ONE object ({e.output}) — the '
+                        f'same unit is recorded twice')
+                elif source != e.file:
+                    bad.append(
+                        f'compilation[{i}]: stem {e.stem!r} appears twice as '
+                        f'{key[1] or "?"} — {source!r} and {e.file!r} are two '
+                        f'sources claiming one stem, and one of them is '
+                        f'dropped when they archive under one name')
+            made.setdefault(key, []).append((e.file, (e.directory, e.output)))
 
         for i, g in enumerate(self.generated_inputs):
             for name in ('output', 'command'):

@@ -877,20 +877,29 @@ def _stem_collisions(tc: Toolchain) -> dict[str, list[str]]:
 
 def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str],
                                    dict[str, str]]:
-    """``(entries, object -> stem, object -> its compile flags)``.
+    """``(entries, object -> stem, object -> the entry that owns it)``.
 
     Three things are returned because they answer different questions and
     must not be conflated.  The ENTRIES are the protocol's view: one per
-    stem, because a stem is the protocol's key.  The FIRST MAP is the
-    build's view: one entry per compiled OBJECT, because a source built into
-    several products produces several objects and a link edge names
-    whichever one it wants.  The SECOND MAP is what lets a link operand be
-    judged REPRODUCIBLE from an entry: the entry is one object, but a source
-    compiled once per product has several objects that differ only in where
-    they are written, and this is where each one's flags are kept.
+    DISTINCT translation unit, because a unit is what a stem names and what
+    a link member resolves to.  The FIRST MAP is the build's view: one entry
+    per compiled OBJECT, because a source built into several products
+    produces several objects and a link edge names whichever one it wants.
+    The SECOND MAP says which entry an object belongs to, which is how a
+    product records the object it links rather than just the stem it shares.
 
     Deriving the first map from the deduped entries loses all but one of
     those — which is a protocol that validates and then cannot link.
+
+    WHAT FOLDS INTO ONE UNIT, and what does not: two objects of one source
+    are ONE translation unit when their commands differ only in the paths
+    the invocation writes, and TWO when a flag differs.  The build's own
+    first shape of the second case is PIC/non-PIC — one source compiled for
+    a static library and again with ``-fPIC`` for a shared one.  Both are
+    kept, because the objects are not interchangeable (linking the plain one
+    into a shared library is ``relocation R_X86_64_PC32 ... can not be used
+    when making a shared object``), and dropping one leaves the shared
+    product naming an object nothing makes.
     """
     collisions = _stem_collisions(tc)
     if collisions:
@@ -905,7 +914,12 @@ def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str],
     out: list[CompileEntry] = []
     by_object: dict[str, str] = {}
     obj_norm: dict[str, str] = {}
-    seen: set[tuple[str, str]] = set()
+    obj_entry: dict[str, str] = {}
+    #: The units made so far, by (stem, language), each by the identity of
+    #: the object its own command writes — the candidate an object folds
+    #: into when it is the same translation unit (`_is_derivable_object`).
+    made: dict[tuple[str, str], list[str]] = {}
+    entry_norm: dict[str, str] = {}
     for key, e in sorted(_edges(tc, _raw_entries(tc)).items()):
         src = e.real
         if src is None or src.suffix not in SOURCE_EXTS:
@@ -913,22 +927,33 @@ def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str],
         stem = tc.stem_of(src)
         language = 'fortran' if src.suffix in FORTRAN_EXTS else 'cpp'
         by_object[key] = stem
-        # Every object's OWN compile flags, kept before the dedup below: a
+        # Every object's OWN compile flags, kept before the fold below: a
         # source built once per product has several objects that differ only
-        # in their output path, and `_products` needs each one's flags to
-        # tell that case from the same source built with DIFFERENT flags.
+        # in their output path, and this is what tells that case from the
+        # same source built with DIFFERENT flags (the fold's judgement, and
+        # what a product's recorded object identity later resolves to).
         # Re-rooted exactly as the entry's own command is, so the two are
         # comparable (the entries carry `${TREE}`/`${CORPUS}`, the raw edges
-        # absolute capture paths).
-        if e.command:
-            obj_norm[key] = _norm_cmd(tc.in_tree_space_cmd(
-                _absolutise_paths(e.command, e.directory, src)))
-        if (stem, language) in seen:
-            # The same (stem, language) twice is ONE translation unit compiled
-            # into several products: LAPACK builds 72 of TESTING's helpers
-            # into up to eight executables each.  One entry describes it.
+        # absolute capture paths).  Empty for an edge with no recorded
+        # command, so that two such objects still compare EQUAL and fold.
+        obj_norm[key] = (_norm_cmd(tc.in_tree_space_cmd(
+            _absolutise_paths(e.command, e.directory, src)))
+            if e.command else '')
+        owner = next((prev for prev in made.get((stem, language), ())
+                      if _is_derivable_object(key, prev, entry_norm,
+                                              obj_norm)), None)
+        if owner is not None:
+            # The same (stem, language) compiled the same way again is ONE
+            # translation unit built into several products: LAPACK builds 72
+            # of TESTING's helpers into up to eight executables each.  One
+            # entry describes it, and the products that link the copies all
+            # resolve to it.
+            obj_entry[key] = owner
             continue
-        seen.add((stem, language))
+        ident = tc.in_tree_space(e.obj)
+        made.setdefault((stem, language), []).append(ident)
+        entry_norm[ident] = obj_norm[key]
+        obj_entry[key] = ident
         provides, uses = _module_edges(src)
         # Paths first, then the tree placeholder: absolutising uses the
         # capture directory, which the placeholder would have erased.
@@ -950,7 +975,7 @@ def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str],
     if not out:
         raise ExtractionError(
             'no translation units were found in the compile database')
-    return out, by_object, obj_norm
+    return out, by_object, obj_entry
 
 
 def _stem_of(src: Path, roots: 'Path | list[Path]') -> str:
@@ -1146,13 +1171,13 @@ def _norm_cmd(command: str) -> str:
     return ' '.join(out)
 
 
-def _is_derivable_object(spelled: str, stem: str,
+def _is_derivable_object(spelled: str, unit: str,
                          entry_norm: dict[str, str],
                          obj_norm: dict[str, str]) -> bool:
-    """Whether *spelled* is an object *stem*'s own compile produces.
+    """Whether *spelled* is the object *unit*'s own compile writes.
 
     ``@{objects}`` is expanded from the units the build SELECTED, one object
-    per stem — the object the entry's own command writes.  A link operand
+    per unit — the object the unit's own command writes.  A link operand
     that IS that object is reproducible from the units and may be abstracted.
 
     A build may compile ONE source into several objects (per target), and
@@ -1165,12 +1190,14 @@ def _is_derivable_object(spelled: str, stem: str,
     substitution would silently swap in the one the stem map has (measured:
     fmt links a per-target ``__/src/os.cc.o`` and the substitution put in
     the library's ``fmt.dir/src/os.cc.o``, which lacks
-    ``report_system_error``).  Comparing the commands with their output
-    operand removed is what separates the two: same flags → derivable,
-    different flags → left verbatim, which is the verbatim-replay case.
+    ``report_system_error``).  PIC against non-PIC is the same case and the
+    reason a unit is identified by its OWN object and not by its stem.
+    Comparing the commands with their output operand removed is what
+    separates the two: same flags → derivable, different flags → left
+    verbatim, which is the verbatim-replay case.
     """
     mine = obj_norm.get(spelled)
-    want = entry_norm.get(stem)
+    want = entry_norm.get(unit)
     return mine is not None and want is not None and mine == want
 
 
@@ -1224,14 +1251,23 @@ def _abstract_objects(command: str, spellings: 'list[str]') -> str:
     return out
 
 
-def _products(tc: Toolchain, entries: list[CompileEntry],
-              by_object: dict[str, str],
-              obj_norm: dict[str, str]) -> list[Product]:
-    """The link products, with their members recorded as STEMS.
+def _products(tc: Toolchain, by_object: dict[str, str],
+              obj_entry: dict[str, str]) -> list[Product]:
+    """The link products, with their members recorded as STEMS and OBJECTS.
 
     Members are stems, never file names: a member spelled ``isamax.f.o``
     pins the link line to one form, and a unit converted to C++ would then
     drop out of the archive while the link line still asked for it.
+
+    A product ALSO records which OBJECT of each member it links
+    (``Product.object_ids``), because a stem is not enough to say it: a
+    source the build compiles twice with different flags — PIC for a shared
+    library against the static library's build — is two units, and the one
+    object the stem map keeps cannot stand in for the other.  The recorded
+    object operand is abstracted to ``@{objects}`` exactly as before; what
+    changes is that the placeholder now expands from the object IDENTITY the
+    product names, so a link line naming the shared library's object gets
+    that object and not whichever copy the stem happened to fold to.
 
     The inputs come from ``-t query``, which is the build system's own
     answer about its own graph, rather than from the link command's operands
@@ -1244,45 +1280,33 @@ def _products(tc: Toolchain, entries: list[CompileEntry],
     # than re-deriving a link line (see Product.command).  Asked of the same
     # subtool and the same way the generated sources' commands are.
     commands = tc.commands_for([t for t, _, _ in targets])
-    #: Stem -> the compile command's flags with its output operand removed —
-    #: what a `@{objects}` expansion would produce for that stem is an object
-    #: built the SAME way, so a recorded operand whose own compile matches is
-    #: derivable from the units and may be abstracted.  One that does NOT
-    #: match was built differently (a header-only variant of the same source,
-    #: different defines) and must be replayed verbatim (see the abstraction's
-    #: note).  The output path is left out of the comparison because a source
-    #: compiled once per product differs there and nowhere else.
-    entry_norm: dict[str, str] = {}
-    for e in entries:
-        entry_norm.setdefault(e.stem, _norm_cmd(e.command))
     out: list[Product] = []
     for (target, kind, shared), (explicit, order), command in zip(
             targets, inputs, commands):
         objects: list[str] = []
+        object_ids: list[str] = []
         libs: list[str] = []
         obj_spellings: list[str] = []
-        #: Whether EVERY member operand is the object its unit's own compile
-        #: entry writes — i.e. a `@{objects}` expansion reproduces this
-        #: command's operand list exactly.  A build that compiles one source
-        #: several times (per-target objects, different defines) records
-        #: operands the stem map cannot reproduce, and abstracting them away
-        #: would silently swap in the ONE object the stem does have.
-        derivable = True
         for tok in (*explicit, *order):
             abs_tok = str(tc.to_abs(tok))
-            stem = by_object.get(abs_tok)
-            if stem is not None:
-                objects.append(stem)
+            if abs_tok in by_object:
+                objects.append(by_object[abs_tok])
+                # The unit's OWN object, by identity: what this product
+                # links, and where a `@{objects}` expansion finds it.  A
+                # source built twice with different flags has two of these,
+                # and this is the record that tells them apart.
+                object_ids.append(obj_entry[abs_tok])
                 # How the command SPELLS this object, in the re-rooted
                 # space — the operand `_abstract_objects` will replace.
                 obj_spellings.append(tc.in_tree_space(abs_tok))
-                if not _is_derivable_object(abs_tok, stem, entry_norm,
-                                            obj_norm):
-                    derivable = False
                 continue
             if Path(tok).suffix in _LIB_EXT:
                 libs.append(tc.in_tree_space(tok))
         objects = list(dict.fromkeys(objects))
+        # Deduped by IDENTITY, not by stem: one product may link two objects
+        # of one stem (the PIC and the plain build of a source), and the
+        # expansion has to hand back both.
+        object_ids = list(dict.fromkeys(object_ids))
         libs = list(dict.fromkeys(libs))
         if not objects:
             # A link edge with no unit of ours in it — a helper executable
@@ -1292,22 +1316,18 @@ def _products(tc: Toolchain, entries: list[CompileEntry],
         # Re-rooted like every other recorded command, so a replay writes
         # its products into ITS tree, not the capture tree.  The object
         # operands are then abstracted to `@{objects}` (see
-        # :func:`_abstract_objects`) — but ONLY when they are derivable from
-        # the units: they name the objects the CAPTURE build made, and a link
-        # edge whose members change language must name the ones the CURRENT
-        # build makes.  An operand the stem map cannot reproduce (a
-        # per-target object, one source compiled twice) is left verbatim,
-        # because `@{objects}` would replace it with the single object that
-        # stem DOES have — silently (measured: fmt's `format-impl-test` links
-        # `__/src/os.cc.o`, a header-only build of `src/os.cc`; the
-        # abstraction swapped in the library's `fmt.dir/src/os.cc.o`, which
-        # lacks `report_system_error`).
+        # :func:`_abstract_objects`) — the objects the CAPTURE build made,
+        # which a link edge whose members change language must not keep
+        # naming: the recorded operand is the `.f.o` a converted unit no
+        # longer writes.  The placeholder resolves each member to the object
+        # its OWN recorded identity names (see Product.object_ids).
         cmd = tc.in_tree_space_cmd(
             _absolutise_paths(command, str(tc.build))) if command else ''
-        if command and derivable:
+        if command:
             cmd = _abstract_objects(cmd, obj_spellings)
+        spelled_output = tc.in_tree_space(target)
         out.append(Product(
-            output=tc.in_tree_space(target),
+            output=spelled_output,
             kind=kind,
             shared=shared,
             # What goes INTO the product, by stem — one field for both
@@ -1315,6 +1335,7 @@ def _products(tc: Toolchain, entries: list[CompileEntry],
             # `libs` is separate because a library is a PATH, not a stem:
             # it may be one this protocol does not build.
             stems=tuple(objects),
+            object_ids=tuple(object_ids),
             libs=tuple(libs) if kind == 'exe' else (),
             command=cmd,
             directory=tc.dir_spelling(tc.build),
@@ -2119,10 +2140,10 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     produced |= _scratch_paths(tc)
     tc.produced = frozenset(produced)
     generated = _generated(tc)
-    entries, by_object, obj_norm = _units(tc)
+    entries, by_object, obj_entry = _units(tc)
     proto = Protocol(
         compilation=entries,
-        products=_products(tc, entries, by_object, obj_norm),
+        products=_products(tc, by_object, obj_entry),
         generated_inputs=generated,
         comment=comment or 'onboarded from ' + tc.in_tree_space(build),
     )

@@ -73,6 +73,10 @@ because neither is discoverable from the file alone:
 * **`stem` is the unit's identity** — the source below its own tree root with
   one extension removed, case kept. A product names its inputs as stems, so a
   link line refers to a unit by identity rather than by the file holding it.
+  A stem may hold SEVERAL units (one source compiled for a static library and
+  again, PIC, for a shared one), so a product also records which OBJECT of
+  each it links (`object_ids`); an empty `object_ids` means one object per
+  stem, which is what a protocol captured before that field recorded.
 * **a path has two spellings and they mean opposite things:** under `${TREE}`
   the replay must MAKE it or WORK in it (it travels with the protocol); under
   `${CORPUS}` the corpus SHIPS it (it travels with the checkout). Absolute
