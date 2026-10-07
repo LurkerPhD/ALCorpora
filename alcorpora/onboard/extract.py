@@ -94,6 +94,16 @@ _LINK_EXE = ('EXECUTABLE_LINKER',)
 _LINK_LIB = ('STATIC_LIBRARY_LINKER', 'SHARED_LIBRARY_LINKER',
              'MODULE_LIBRARY_LINKER')
 
+#: The `-Wl,` elements whose VALUE is a directory path, spelled as the link
+#: editor receives them (leading `-` included: the element is `-rpath`, not
+#: `rpath` — the failure to notice that left every rpath unspelled).
+#: Everything else in a link-editor argument list (`--as-needed`, `-z,relro`,
+#: `--build-id=sha1`) is an option and is left byte-for-byte.  Kept as an
+#: explicit set rather than a "contains a slash" test: an option's value can
+#: contain one, and what makes these paths is the LINKER's contract, not the
+#: character.
+_WL_PATH_ELEMENTS = frozenset({'-rpath', '-rpath-link'})
+
 _MODULE_PROVIDES = re.compile(
     r'^\s*module\s+(?!procedure\b)([A-Za-z_]\w*)', re.I | re.M)
 _MODULE_USES = re.compile(r'^\s*use\s+(?:,\s*\w+\s*::\s*)?([A-Za-z_]\w*)',
@@ -452,6 +462,28 @@ class Toolchain:
         for prefix in ('-I', '-isystem', '-J', '-fmoddir', '-module'):
             if tok.startswith(prefix) and len(tok) > len(prefix):
                 return prefix + self._spell_token(tok[len(prefix):], directory)
+        # `-Wl,` carries the LINK EDITOR's own argument list, comma-joined, and
+        # some elements of it are PATHS: `-Wl,-rpath,<dir>` and
+        # `-Wl,-rpath-link,<dir>` name a directory the product loads from at
+        # run time.  The flag is the linker's argument syntax, not part of the
+        # path, so it is held back and the path is spelled on its own — the
+        # same rule the `-I<dir>` prefixes above follow.  An element that is
+        # NOT a path (`--as-needed`, `-z,relro`) is left byte-for-byte, which
+        # is why this cannot simply spell every comma element.
+        #
+        # Measured: a CMake link edge spelled its `-o` and its library against
+        # the placeholders on the SAME line while the rpath beside them kept
+        # the corpus's absolute path (`-Wl,-rpath,/home/.../build/lib`), so a
+        # corpus copied elsewhere would have loaded its shared library from a
+        # directory it does not have.  016 kept 53 such paths, 018 kept 10,
+        # 015 kept 4 — every corpus whose build writes an absolute rpath.
+        if tok.startswith('-Wl,'):
+            parts = tok[len('-Wl,'):].split(',')
+            out = [parts[0]]
+            for prev, part in zip(parts, parts[1:]):
+                out.append(self._spell_token(part, directory)
+                           if prev in _WL_PATH_ELEMENTS else part)
+            return '-Wl,' + ','.join(out)
         # AN OPTION IS NOT A PATH, whatever it contains.  `--tdi=CMakeFiles/
         # x.json` has a slash in its VALUE, and the relative-path branch below
         # prefixed the WHOLE token with the build directory (`<build>/--tdi=…`),
