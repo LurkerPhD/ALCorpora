@@ -508,6 +508,22 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
             if deps:
                 joined = ';'.join(str(d) for d in deps)
                 props.append(f'DEPENDS "{joined}"')
+            # Every OTHER property the registration declared, put back
+            # verbatim (its paths already re-spelled against THIS tree — see
+            # the extractor's `capture_tests`).  A registration's properties
+            # are part of what it MEANS: `WILL_FAIL` is what makes an
+            # expected non-zero exit a pass, `ENVIRONMENT_MODIFICATION` is
+            # what tells a suite where the library it just built is, and
+            # `FIXTURES_*`/`PROCESSORS` order and parallelise it.  Dropping
+            # them made the replay's suite a different suite from the
+            # corpus's — measured, 27 cases across two corpora.
+            for pname, value in sorted((t.get('properties') or {}).items()):
+                if isinstance(value, (list, tuple)):
+                    items = [_test_path(str(v)) for v in value]
+                    joined = ';'.join(_cmake_string(i) for i in items)
+                else:
+                    joined = _cmake_string(_test_path(str(value)))
+                props.append(f'{pname} "{joined}"')
             if props:
                 lines.append(f'set_tests_properties("{name}" PROPERTIES '
                              + ' '.join(props) + ')')

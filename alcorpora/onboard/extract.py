@@ -631,8 +631,104 @@ class Toolchain:
         # Not produced: it is READ, so it travels with the corpus checkout
         # when one is known (``${CORPUS}/<rel>``) and otherwise keeps naming
         # the capture tree absolutely.
-        spelled = self._read_spelling(resolved)
+        spelled = self.anchor_spelling(resolved)
         return spelled if spelled is not None else str(resolved)
+
+    def _spell_test_arg(self, tok: str, directory: Path | None = None) -> str:
+        """One element of a recorded ARGV — a test registration's command.
+
+        A test registration is an argument VECTOR, not a shell line, so an
+        element is never re-joined from pieces: an element that carries a
+        space is one argument (`sh -c "cd X && Y"` is the shape a build
+        system registers), and re-quoting it here would hand the runner a
+        different argument than the project registered.
+
+        A ``${TREE}``/``${CORPUS}`` already in the text is left alone: the
+        vector is spelled once, and spelling a spelled path again would
+        re-anchor whatever the first pass decided.
+        """
+        if TREE in tok or CORPUS in tok:
+            return tok
+        root, c = str(self.root), self.corpus_root
+        touched = root in tok or (c is not None and str(c) in tok)
+        if not touched:
+            return tok
+        if any(ch.isspace() for ch in tok):
+            try:
+                sub = shlex.split(tok)
+            except ValueError:
+                return self._re_root_embedded(tok)
+            if len(sub) > 1:
+                return self._re_root_embedded(
+                    ' '.join(self._spell_token(s, directory) for s in sub))
+            return self._re_root_embedded(tok)
+        return self._re_root_embedded(self._spell_token(tok, directory))
+
+    def _re_root_embedded(self, text: str) -> str:
+        """Re-root a capture path that is GLUED to something that is not a path.
+
+        The whole-token rule answers a token that IS a path, and a capture
+        path can also sit INSIDE one: a flag and its operand are written
+        without a separator (`-B<dir>`, `-S<dir>`, `-DNAME=<dir>`,
+        `LD_LIBRARY_PATH=<dir>`), and no list of which flags take an operand
+        can be complete — it would be one toolchain's vocabulary.
+
+        So a path that SURVIVED the whole-token spelling is re-rooted where
+        it sits: the surviving root substring is the one embedded in
+        something else, and replacing it cannot touch a path the whole-token
+        rule already answered (those came back as placeholders).
+
+        Measured: a corpus whose registrations drive nested builds spelled
+        `-B<capture>/build/test/x -S<capture>/build/test/y` — a replay then
+        configured and built the CAPTURE's tree, and its verdict was about a
+        project it never built.  Nothing said so while the replay ran in a
+        mirror of that tree, where the paths resolved.
+        """
+        root, c = str(self.root), self.corpus_root
+        roots = [(root, TREE)]
+        if c is not None:
+            roots.append((str(c), CORPUS))
+        if not any(r in text for r, _ph in roots):
+            # Nothing survived: the whole token was a path and came back a
+            # placeholder.  `escape_roots` would ESCAPE that placeholder's
+            # own `$`, turning `${TREE}` into a literal `$${TREE}` — a path
+            # nobody wrote.
+            return text
+        # The TREE root FIRST and only when it really matches: an
+        # out-of-source corpus's build tree can sit INSIDE the checkout, and
+        # `escape_roots` takes the pairs in order, so the more specific
+        # anchor has to be the one that wins.
+        return escape_roots(text, roots)
+
+    def _spell_test_var(self, item: str, directory: Path | None = None) -> str:
+        """One ``NAME=VALUE`` element of an environment property.
+
+        An environment property carries its values as ``NAME=VALUE``, and the
+        VALUE may itself be a path (``LD_LIBRARY_PATH=<build>``) or a
+        path-list OPERATION on one (``PYTHONPATH=path_list_prepend:<dir>``).
+        The name and the operation are the runner's syntax; the path is the
+        only part that is this tool's to re-spell, and spelling the whole
+        element as one path would resolve ``NAME=op:`` as a directory and
+        send the replay looking for it.
+
+        Which part is a path is answered by SHAPE (a ``/`` in it) rather than
+        by a table of the runner's operations: a table would be one build
+        system's vocabulary in a tool that must not know it, and an
+        operation this list did not carry would silently keep a capture-tree
+        path.
+        """
+        name, sep, rest = item.partition('=')
+        if not sep:
+            # Not an assignment: a scalar property, and the ones a corpus
+            # spells as a path (a requirements list, a resource name) are
+            # spelled by the ordinary rule.
+            return self._spell_test_arg(item, directory)
+        op, colon, value = rest.partition(':')
+        if colon and '/' in value:
+            return f'{name}={op}:{self._spell_test_arg(value, directory)}'
+        if '/' in rest:
+            return f'{name}={self._spell_test_arg(rest, directory)}'
+        return item
 
     def in_tree_space_cmd(self, command: str,
                           directory: 'Path | None' = None) -> str:
@@ -2065,8 +2161,7 @@ def _vendored_stems(proto: Protocol, build: Path | str,
 
 
 
-def capture_tests(build: Path | str, tree_root: Path | str,
-                  corpus_root: Path | str | None = None) -> list[dict]:
+def capture_tests(tc: Toolchain) -> list[dict]:
     """The build's test registrations, through CTest's own JSON interface.
 
     A generated build must be runnable the way the project runs it, and for a
@@ -2083,12 +2178,19 @@ def capture_tests(build: Path | str, tree_root: Path | str,
     backtrace is dropped: it names the project's own CMakeLists line, which a
     generated build does not have.
 
-    Paths are re-spelled against *tree_root* the same way every other path in
-    the protocol is, so a replay registers tests against ITS tree rather than
-    the one the protocol was captured from.  A build with no CTest
-    registration returns ``[]`` — an absent declaration, not an error.
+    Every path is re-spelled by the ROLE the toolchain gives it — the same
+    rule the unit and product commands get (see
+    :meth:`Toolchain.anchor_spelling`).  It used to be re-spelled
+    ``escape_roots``, tree FIRST and blind, which answered "under the tree"
+    for anything under it and so filed a corpus-shipped directory a test
+    READS (and a shipped file it reads) as a build product: a replay then
+    looked for them in its own tree, where the corpus had never put them.
+    Measured on a corpus whose test reads ``<checkout>/files``.
+
+    A build with no CTest registration returns ``[]`` — an absent
+    declaration, not an error.
     """
-    build = Path(build).resolve()
+    build = Path(tc.build).resolve()
     ctest = shutil.which('ctest')
     if ctest is None:
         return []
@@ -2110,11 +2212,29 @@ def capture_tests(build: Path | str, tree_root: Path | str,
     except (ValueError, json.JSONDecodeError):
         return []
 
-    tree = Path(tree_root).resolve() if tree_root else build
-    corpus = Path(corpus_root).resolve() if corpus_root else None
+    where = Path(tc.build)
 
     def _spell(value: str) -> str:
-        return escape_roots(str(value), [(tree, TREE), (corpus, CORPUS)])
+        """One registered ARGV element, spelled by its role.
+
+        The rule is the toolchain's (see
+        :meth:`Toolchain.anchor_spelling`), so a path a test reads and a path
+        a unit compiles cannot come out spelled against different anchors.
+        """
+        return tc._spell_test_arg(str(value), where)
+
+    def _spell_value(value):
+        """A property's value, spelled like the registration's own arguments.
+
+        A property is a LIST or a scalar, and CTest says which: ``DEPENDS`` and
+        ``ENVIRONMENT_MODIFICATION`` come as lists, ``WORKING_DIRECTORY`` and
+        ``WILL_FAIL`` as one value.  The shape is preserved rather than
+        flattened, because a generator that needs to register it back has to
+        know which it was.
+        """
+        if isinstance(value, (list, tuple)):
+            return [tc._spell_test_var(str(v), where) for v in value]
+        return tc._spell_test_var(str(value), where)
 
     out: list[dict] = []
     for t in payload.get('tests') or ():
@@ -2140,6 +2260,30 @@ def capture_tests(build: Path | str, tree_root: Path | str,
                     deps = [str(d) for d in (value or ())]
                 if deps:
                     entry['depends'] = deps
+            elif not pname.startswith('_'):
+                # EVERY OTHER PROPERTY THE REGISTRATION DECLARES.  A
+                # registration is not only a command: properties beside it
+                # decide what its exit status MEANS (WILL_FAIL), what it can
+                # find at run time (ENVIRONMENT_MODIFICATION: PYTHONPATH,
+                # LD_LIBRARY_PATH), what may run beside it (FIXTURES_*,
+                # PROCESSORS) and how long it may take (TIMEOUT).
+                #
+                # Keeping only WORKING_DIRECTORY/DEPENDS was invisible while
+                # a replay ran in a MIRROR of the capture tree: the registry
+                # it read was the CAPTURE's — CMake's own file, with every
+                # property in it — so the replay's registrations were never
+                # the ones under test.  Measured once the tree is empty, two
+                # corpora, one mechanism: a dump-and-restore example whose
+                # expected exit-1 was registered WILL_FAIL failed as a real
+                # failure (7 cases), and a python suite whose built library
+                # was put on PYTHONPATH/LD_LIBRARY_PATH by
+                # ENVIRONMENT_MODIFICATION died importing it (20 cases).
+                #
+                # `_`-prefixed names are CMake's own bookkeeping — the
+                # backtrace names the project's CMakeLists line, which a
+                # generated build does not have and CMake would refuse.
+                entry.setdefault('properties', {})[pname] = _spell_value(
+                    prop.get('value'))
         out.append(entry)
     return out
 
@@ -2678,7 +2822,7 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     # in.  Recorded here so that every consumer reads ONE answer instead of
     # re-deriving one from a config field; see :func:`own_roots_for`.
     proto.own_roots = own_roots_for(proto, build, root, project_root)
-    proto.tests = capture_tests(build, root, tc.corpus_root)
+    proto.tests = capture_tests(tc)
     # The DEPENDENCY files the units' own scans wrote, which is the
     # compiler's record of what each unit read (see
     # `capture_support_files`).
