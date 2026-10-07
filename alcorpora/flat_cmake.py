@@ -427,11 +427,17 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         # A CMake BRACKET argument, because the content is source code: quotes,
         # semicolons and backslashes all survive it with no escaping at all.
         # The delimiter carries as many `=` as it takes for its own closing
-        # sequence to be absent from the content — a fixed `[[...]]` breaks on
-        # any file containing `]]`, and the failure is a PARSE error naming
-        # the bracket rather than the file.
+        # sequence to be absent from the argument the LEXER sees — which is
+        # the content FOLLOWED BY that sequence, not the content alone.  A
+        # content that ends in `]` puts a `]]` at that boundary, the argument
+        # closes one byte early and the leftover `]` is a parse error.
+        # Measured, on a JSON-ish test fixture with no trailing newline:
+        # `CMake Error at CMakeLists.txt:407: Syntax Error in cmake code at
+        # column 192  Argument not separated from preceding token by
+        # whitespace` — a PARSE error naming a column, not the file, and one
+        # that fails the whole project's replay rather than that one file.
         eq = ''
-        while f']{eq}]' in content:
+        while f']{eq}]' in content + f']{eq}':
             eq += '='
         # `file(WRITE)` does not create directories, and a registration
         # whose working directory does not exist is "Failed to change
