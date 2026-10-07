@@ -313,86 +313,157 @@ class Toolchain:
     #: first, so only the read half is re-rooted here.
     corpus_root: 'Path | None' = None
 
-    def _read_spelling(self, a: Path) -> str | None:
-        """*a* spelled against the corpus anchor, or ``None`` when neither root.
-
-        The READ half of :meth:`in_tree_space`: a shipped path under the
-        corpus checkout becomes ``${CORPUS}/<rel>``.  It is the produced/read
-        split, not "which tree", that decides — an IN-SOURCE build has the
-        corpus and the build tree at the same path, and its sources are still
-        read, so they still travel with the corpus rather than the machine.
-        A produced path never reaches here: :meth:`in_tree_space` answers it
-        with ``${TREE}`` first.
-        """
-        c = self.corpus_root
-        if c is None:
-            return None
+    # ── the ONE role rule ──
+    def _beneath(self, a: Path, root: Path) -> str | None:
+        """*a* relative to *root*, or ``None`` when it is not below it."""
         try:
-            rel = Path(a).relative_to(Path(c))
+            return Path(a).relative_to(Path(root)).as_posix()
         except ValueError:
             return None
-        text = rel.as_posix()
-        return CORPUS if text == '.' else f'{CORPUS}/{escape_tree(text)}'
+
+    def _is_build_scratch(self, a: Path) -> bool:
+        """Whether *a* is a file the BUILD WRITES although nothing declares it.
+
+        The dependency file a compile's scan drops beside an object
+        (``-MF``/``--dep=``) is one: the build system names it as a rule's
+        ``depfile``, not as an output, so the edge list does not carry it and
+        the compiler writes it all the same.  A per-file test cannot tell it
+        from a file the corpus shipped, which is why the extractor puts it
+        into :attr:`produced` and every spelling question asks this one.
+
+        It exists as its own name because it is the COMPLEMENT of
+        :meth:`_shipped_under_the_build`: together they split "a file under
+        the build directory that no edge produces" into the build's own
+        scratch and the corpus's shipped file, which are the two things it
+        can be.
+        """
+        return str(a) in self.produced
+
+    def _shipped_under_the_build(self, a: Path) -> bool:
+        """Whether *a* is a FILE the build tree merely CONTAINS.
+
+        The one exception to "under the build directory is the tree's".  A
+        hand-written file that sits in a build tree — because the build
+        system runs where the sources are — is READ, not remade, and spelling
+        it ``${TREE}`` names a file no replay will ever have (measured: a
+        replayed build died on exactly that).
+
+        A FILE that exists, is not produced and is not build scratch is the
+        decidable form of "shipped": a DIRECTORY, or a path that does not
+        exist yet, is something the build runs in or makes, and the scratch
+        set is what the last sentence of :meth:`_is_build_scratch` covers.
+        Both halves matter — a build directory the build will use need not
+        exist at capture time (a test registration's destination directory is
+        made by the command that copies into it), and treating "does not
+        exist" as shipped would answer ``${CORPUS}`` for it.
+        """
+        if self._is_build_scratch(a):
+            return False
+        try:
+            return Path(a).is_file()
+        except OSError:
+            return False
+
+    def anchor_spelling(self, path: str | Path) -> str | None:
+        """*path* in the spelling its ROLE gives it, or ``None`` for absolute.
+
+        ONE question, asked wherever a path is recorded — a unit's command, a
+        product's command, a test registration, a support file.  It was asked
+        in three places with three different answers, and each disagreement
+        wrote a protocol that replays wrong:
+
+        * a build directory reached through a ``cd`` inside a command was
+          read as a corpus file, so the replay changed into the CAPTURE
+          tree's build directory and wrote there;
+        * a shipped file a test READS was re-rooted onto the tree (tree
+          first and blind), so the replay looked for it in a build tree the
+          corpus never put it in.
+
+        The rule, in order — the order IS the rule, and each step is a fact
+        about the path rather than about the record point it was seen at:
+
+        1. **under the BUILD directory** → ``${TREE}``, unless the path is a
+           FILE the build tree merely contains and nothing writes.  That
+           directory is the build's own workspace: a replay must run its
+           commands there (a ``cd`` target), compile against it (``-I``/
+           ``-J``), write its scratch there (an object's dependency file) and
+           write its outputs there, or its outputs land in the tree it is
+           proving something about.  The exception is the read half of the
+           produced/read split: a hand-written file that happens to sit in a
+           build tree is READ, not remade (measured — a replayed build died
+           on ``${TREE}/common_blocks.cpp``), so step 3 answers it.
+        2. **something the build PRODUCES** → ``${TREE}``.  A replay makes
+           it again (an object, a generated source, a product).
+        3. **under the CORPUS checkout** → ``${CORPUS}``.  Nothing
+           regenerates it; it travels with the corpus the protocol sits
+           beside.
+        4. otherwise → ``None``: absolute, because it names something on
+           this machine that neither tree owns (a system library, a header
+           from a third-party prefix).
+
+        Step 1 is guarded by ``build != root``, so an IN-SOURCE build — where
+        the corpus and the build tree are one directory and every shipped
+        source is inside it — is answered by steps 2-4, unchanged.
+        """
+        a = Path(self.to_abs(path))
+        if str(self.build) != str(self.root) \
+                and self._beneath(a, self.build) is not None \
+                and not self._shipped_under_the_build(a):
+            rel = self._beneath(a, self.root)
+            if rel is not None:
+                return TREE if rel == '.' else f'{TREE}/{escape_tree(rel)}'
+        if str(a) in self.produced:
+            rel = self._beneath(a, self.root)
+            if rel is not None:
+                # Outside the tree it cannot be re-rooted onto it: it is
+                # spelled absolute, as every non-produced path outside is.
+                return TREE if rel == '.' else f'{TREE}/{escape_tree(rel)}'
+        c = self.corpus_root
+        if c is not None:
+            rel = self._beneath(a, c)
+            if rel is not None:
+                return CORPUS if rel == '.' else f'{CORPUS}/{escape_tree(rel)}'
+        return None
 
     def in_tree_space(self, path: str | Path) -> str:
-        """*path* in the protocol's spelling.
+        """*path* in the protocol's spelling — the one role rule, plus escape.
 
-        TWO CASES UNDER THE ROOT, and conflating them loses the build:
+        The ROLE is :meth:`anchor_spelling`'s answer; this method adds only
+        the fallback for a path no tree owns, which is the path ESCAPED (a
+        literal ``$`` in it must not come back as a placeholder nobody
+        wrote).  Everything that records a path uses that one rule, so a
+        path's spelling cannot depend on which record point saw it first.
 
-        * the path is one the build PRODUCES — a generated source, an object
-          — so a replay must make it for itself and it is spelled
-          ``${TREE}/<rel>``;
-        * the path is one the project SHIPS and merely happens to sit under
-          the build tree — NASTRAN-95's hand-written ``common_blocks.cpp``
-          is in its build tree because the Makefile runs there.  That file
-          does not travel with the placeholder: nothing will regenerate it,
-          so ``${TREE}/common_blocks.cpp`` names a file the replay will
-          never have.  Measured: the replayed build died on it.
-
-        Anything above the root is absolute, because the replay reads it as
-        it stands — unless the corpus checkout is known and the path is under
-        it, in which case it is ``${CORPUS}/<rel>``: a shipped file travels
-        with the corpus, so spelling it absolute would pin the protocol to
-        one machine for no gain (see :attr:`corpus_root`).
-
-        The re-rooting escapes ``$`` (see
-        :func:`alcorpora.private_protocol.escape_tree`).  It has to: a build
-        system's own variables and a shell's are spelled with the same
-        character, and an unescaped one left in a recorded command is read
-        back as a placeholder nobody wrote.
+        The work this method used to do on its own — "produced, else
+        under-the-corpus, else absolute" — answered the TREE case with the
+        build's PRODUCED set alone, so a directory the build works in (a
+        product command's ``cd`` target) had no tree answer at all and was
+        filed as a corpus path.  See :meth:`anchor_spelling` for the rule and
+        for what each of the two disagreements cost.
         """
         a = self.to_abs(path)
-        if str(a) in self.produced:
-            try:
-                rel = a.relative_to(self.root)
-            except ValueError:
-                return escape_tree(str(a))
-            text = rel.as_posix()
-            return TREE if text == '.' else f'{TREE}/{text}'
-        spelled = self._read_spelling(a)
+        spelled = self.anchor_spelling(a)
         return spelled if spelled is not None else escape_tree(str(a))
 
     def dir_spelling(self, path: str | Path) -> str:
-        """A DIRECTORY's spelling: under the tree it travels, else absolute.
+        """A DIRECTORY a command RUNS in: under the tree it travels.
 
-        A command's working directory follows the tree, which is a different
-        question from :meth:`in_tree_space`'s "did the build produce this?" —
-        a build directory is not produced by anything, but a replay must run
-        its commands in ITS OWN copy of it, not in the tree the protocol was
-        captured from.  So a directory under the root is spelled ``${TREE}``
-        regardless of whether anything writes it.  A directory under the
-        corpus checkout (and not under the build tree) travels with the
-        corpus, so it is ``${CORPUS}``.
+        A command's working directory follows the tree, which is one step
+        :meth:`anchor_spelling` does not take: an IN-SOURCE build has the
+        corpus and the build tree at the same path, so a directory under the
+        root is under the corpus too, and the corpus step would send a replay
+        to run its commands in the corpus checkout instead of its own tree.
+        A directory under the root is therefore ``${TREE}`` whatever else
+        contains it; above the root the one role rule answers (the corpus
+        step, then absolute).
         """
         a = self.to_abs(path)
-        try:
-            rel = a.relative_to(self.root)
-        except ValueError:
-            spelled = self._read_spelling(a)
-            return spelled if spelled is not None else escape_tree(str(a))
-        text = rel.as_posix()
-        # Escape the RELATIVE part only: `${TREE}` must stay a placeholder.
-        return TREE if text == '.' else f'{TREE}/{escape_tree(text)}'
+        rel = self._beneath(a, self.root)
+        if rel is not None:
+            # Escape the RELATIVE part only: `${TREE}` must stay a placeholder.
+            return TREE if rel == '.' else f'{TREE}/{escape_tree(rel)}'
+        spelled = self.anchor_spelling(a)
+        return spelled if spelled is not None else escape_tree(str(a))
 
     def stem_of(self, source: Path) -> str:
         """*source*'s extension-independent identity below ITS OWN tree.
@@ -504,13 +575,13 @@ class Toolchain:
                         resolved = Path(value).resolve()
                     except OSError:
                         return tok
-                    if str(resolved) in self.produced:
-                        return f'{flag}={self.in_tree_space(resolved)}'
-                    # A value under the corpus is READ too, exactly as a bare
-                    # operand is: `--src-orig=<corpus>/.../dasum.f` is CMake's
-                    # own record of where the source came from, and leaving it
-                    # absolute keeps a machine path in the file for no gain.
-                    spelled = self._read_spelling(resolved)
+                    # A value is a PATH spelled by its role like any other:
+                    # `--workdir=<build>/...` names the build's own scratch,
+                    # while `--src-orig=<corpus>/.../dasum.f` is CMake's own
+                    # record of where a shipped source came from.  Filing
+                    # both as "read" wrote a machine path into the file for
+                    # one and aimed the other at the corpus.
+                    spelled = self.anchor_spelling(resolved)
                     if spelled is not None:
                         return f'{flag}={spelled}'
             return tok
@@ -1828,6 +1899,13 @@ def capture_support_files(tests: list[dict], build: Path | str,
     return [seen[k] for k in sorted(seen)]
 
 
+
+
+#: The flags that NAME a dependency file a compiler scan wrote: CMake's own
+#: Fortran scan (`--dep=`) and the C/C++ preprocessor's (`-MF`).
+_DEP_FLAGS = ('--dep=', '-MF')
+
+
 def extract_protocol(build_dir: Path | str, *,
                      tree_root: Path | str | None = None,
                      comment: str = '',
@@ -2032,6 +2110,13 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
             produced.add(str(tc.to_abs(path)))
         elif any(k in rule for k in (*_LINK_EXE, *_LINK_LIB)):
             produced.add(str(tc.to_abs(path)))
+    # The files a compile WRITES that no edge declares: the dependency file
+    # its scan drops beside the object (`-MF`, `--dep=`), which a replay's
+    # compiler writes just the same.  They belong in this set for the same
+    # reason the objects do — the set is what tells ``${TREE}`` from a
+    # corpus file, and a file the build writes is the tree's, whether or not
+    # the build system bothered to declare it as an output.
+    produced |= _scratch_paths(tc)
     tc.produced = frozenset(produced)
     generated = _generated(tc)
     entries, by_object, obj_norm = _units(tc)
@@ -2049,6 +2134,54 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     proto.tests = capture_tests(build, root, tc.corpus_root)
     proto.support_files = capture_support_files(proto.tests, build, root)
     return proto
+
+
+def _scratch_paths(tc: Toolchain) -> set[str]:
+    """Absolute paths a compile WRITES without any edge declaring them.
+
+    The dependency file the compiler's scan drops beside an object.  Read
+    off the raw records rather than the built entries, because this has to
+    happen BEFORE anything is spelled — the spelling asks ``produced``.
+    """
+    out: set[str] = set()
+    for e in _raw_entries(tc):
+        directory = e.get('directory') or str(tc.build)
+        for command in (e.get('command') or '',):
+            for dep in _dep_file_operands(command, directory, tc.build):
+                out.add(str(dep))
+    return out
+
+
+def _dep_file_operands(command: str, directory: str,
+                       tree: Path) -> list[Path]:
+    """Every dependency file *command* names, resolved against *directory*.
+
+    The operand is spelled in the protocol's own space by the time it is
+    read here, so ``${TREE}`` is expanded against *tree* before anything is
+    looked at on disk — and a file the expansion does NOT find is still
+    returned, because the caller wants to ask what it lists.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return []
+    out: list[Path] = []
+    # The DIRECTORY too: by the time this reads a command, the command and
+    # the directory it runs in are both in the protocol's spelling, so a
+    # relative operand resolves against the EXPANDED directory, not against
+    # a literal `${TREE}/build`.
+    base = Path(expand_tree(str(directory), tree))
+    for i, tok in enumerate(argv):
+        for flag in _DEP_FLAGS:
+            if flag.endswith('=') and tok.startswith(flag):
+                value = tok[len(flag):]
+            elif tok == flag and i + 1 < len(argv):
+                value = argv[i + 1]
+            else:
+                continue
+            p = Path(expand_tree(value, tree))
+            out.append(p if p.is_absolute() else base / p)
+    return out
 
 
 def extract_and_prove(build_dir: Path | str, *,

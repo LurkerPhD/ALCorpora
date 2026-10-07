@@ -74,9 +74,13 @@ because neither is discoverable from the file alone:
   one extension removed, case kept. A product names its inputs as stems, so a
   link line refers to a unit by identity rather than by the file holding it.
 * **a path has two spellings and they mean opposite things:** under `${TREE}`
-  the replay must MAKE it (it travels with the protocol); absolute, the replay
-  only READS it (it does not travel). What decides is **"does the build
-  produce it?"**, never where the file happens to sit. A bare `$` is refused.
+  the replay must MAKE it or WORK in it (it travels with the protocol); under
+  `${CORPUS}` the corpus SHIPS it (it travels with the checkout). Absolute
+  means neither — the machine that captured it. What decides is the path's
+  ROLE: does the build produce it, is it inside the build's own directory, or
+  does the corpus merely contain it. Every record point asks that one
+  question, so a path cannot come out spelled one way in a unit's command and
+  another in a test registration. A bare `$` is refused.
 
 ## Procedure
 
