@@ -357,7 +357,23 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     # nothing has made yet — the ordering a build-time `make_directory` cannot
     # satisfy.  Only directories under THIS tree: a command working outside it
     # is naming the capture tree, which the replay must not create in.
+    #
+    # The DIRECTORIES THE UNITS' OWN FLAGS NAME are here for the same reason
+    # and are the other half of one fact.  A module directory (`-J`) is where
+    # the compiler WRITES a `.mod`, and the compiler does not create it: a
+    # replay whose `-J` names a directory nothing has made dies with
+    # `Cannot open module file '.../x.mod0' for writing`, which names neither
+    # the flag nor the directory.  It used to go unnoticed because the flag
+    # named the CAPTURE tree's own directory, which the capture build had
+    # already made; the moment such a flag is spelled against the replay's
+    # own tree (which is where it belongs — the build writes there) the
+    # directory has to be the replay's too, and nothing else makes it.
+    # Read from the protocol's `build` section, which is where the extractor
+    # recorded these same flag operands.
     tree_prefix = str(tree).replace('\\', '/').rstrip('/')
+    for key in ('module_dirs', 'include_dirs'):
+        for d in (protocol.build or {}).get(key) or ():
+            work_dirs.add(_expand(str(d), tree, corpus))
     for d in sorted(work_dirs):
         dn = str(d).replace('\\', '/').rstrip('/')
         if dn == tree_prefix or dn.startswith(tree_prefix + '/'):

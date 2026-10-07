@@ -2667,13 +2667,42 @@ def extract_protocol(build_dir: Path | str, *,
     that dropped them would build without them silently.
     """
     build = Path(build_dir).resolve()
+    proto = _read_and_fill(build, tree_root, comment, project_root,
+                           corpus_folder, cfg=cfg, prepare=prepare)
+    if not verify:
+        return proto
+    _prove(proto, build, tree_root, work_root, project_root=project_root,
+           corpus_folder=corpus_folder)
+    return proto
+
+
+def _read_and_fill(build: Path, tree_root: Path | str | None, comment: str,
+                   project_root: Path | str | None,
+                   corpus_folder: Path | str | None, *,
+                   cfg: dict | None = None,
+                   prepare: 'list[dict] | None' = None) -> Protocol:
+    """``_read`` plus the two sections no compile database can carry.
+
+    ONE implementation, because there are two entry points into the
+    extractor (:func:`extract_protocol`, which returns the artifact, and
+    :func:`extract_and_prove`, which returns it with the evidence) and they
+    drifted: the second filled these sections and the first did not, so
+    every protocol the FLOW produced was missing them.  Measured: a replay
+    of such a protocol died with ``Cannot open module file
+    '.../build/include/testdrive.mod0' for writing`` — the `-J` directory a
+    unit writes its `.mod` into was named on the command and therefore never
+    recorded, and the generator creates only the directories the `build`
+    section declares.  It surfaced only once the replay's tree stopped being
+    a copy of the capture tree, which already held the directory.
+
+    ``capture`` records where this came from, as observed.  `${TREE}` is the
+    BUILD tree (see :func:`infer_tree_root`), and whether the build ran IN
+    the source tree or beside it changes where every generated source lands —
+    so a consumer must not re-derive it, and a caller must not override it
+    with a guess (a `--tree-root` one level off silently re-roots thousands
+    of generated sources).  The skill fills `capture`; the flow reads it.
+    """
     proto = _read(build, tree_root, comment, project_root, corpus_folder)
-    # RECORD where this came from, as observed.  `${TREE}` is the BUILD tree
-    # (see :func:`infer_tree_root`), and whether the build ran IN the source
-    # tree or beside it changes where every generated source lands — so a
-    # consumer must not re-derive it, and a caller must not override it with
-    # a guess (a `--tree-root` one level off silently re-roots thousands of
-    # generated sources).  The skill fills `capture`; the flow reads it.
     tree = Path(tree_root).resolve() if tree_root else infer_tree_root(build)
     proto.capture = {
         'tree': str(tree),
@@ -2684,10 +2713,6 @@ def extract_protocol(build_dir: Path | str, *,
     # backend that happened to produce it, so a make tree gets them too.
     proto.build = capture_build(proto, tree, cfg=cfg)
     proto.prepare = capture_prepare(declared=prepare)
-    if not verify:
-        return proto
-    _prove(proto, build, tree_root, work_root, project_root=project_root,
-           corpus_folder=corpus_folder)
     return proto
 
 
@@ -2938,9 +2963,16 @@ def extract_and_prove(build_dir: Path | str, *,
     has to SHOW someone the proof — which the onboarding skill does, because
     a protocol nobody has seen rebuilt is a protocol nobody should trust —
     needs the report itself.
+
+    Both go through :func:`_read_and_fill`, so the artifact is the SAME
+    object whichever door it came through.  They did not, once: this one
+    returned the protocol WITHOUT the `build`/`capture` sections, and every
+    protocol the flow produced was missing the directories a replay has to
+    create (see :func:`_read_and_fill`).
     """
     build = Path(build_dir).resolve()
-    proto = _read(build, tree_root, comment, project_root, corpus_folder)
+    proto = _read_and_fill(build, tree_root, comment, project_root,
+                           corpus_folder)
     work = (Path(work_root).resolve() if work_root
             else build.parent / '.selfcheck')
     report = _prove(proto, build, tree_root, work,
