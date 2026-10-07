@@ -59,16 +59,30 @@ DEFAULT_POLICY_FLAGS = ('-falign-functions=64', '-DF2C_NO_BLAS')
 def _prepare_is_done(op: dict, base: Path) -> bool:
     """The corpus's own test that *op* has already happened.
 
-    ``check.path`` is relative to *base* (the project's own checkout): a
-    submodule path, a stale file a setup step removes.  ``exists`` defaults
-    to true -- the op is done when the path is there -- and may be false for
-    a check that is satisfied by the path being GONE.
+    Two shapes, and the flow's own ``ensure_corpus`` accepts both — this
+    copy knew only the second, so a corpus whose op tests itself with a
+    SHELL LINE crashed here with ``'str' object has no attribute 'get'``
+    after its protocol had been written and proved (measured on a corpus
+    whose op is `grep -q 'set(_rev "...")' <file>`).  One definition of
+    what a ``check`` means, or the two halves of the flow disagree about
+    which corpus can be onboarded.
+
+    * a STRING is a shell line that exits 0 when the op is done;
+    * ``check.path`` is relative to *base* (the project's own checkout): a
+      submodule path, a stale file a setup step removes.  ``exists``
+      defaults to true -- the op is done when the path is there -- and may
+      be false for a check that is satisfied by the path being GONE.
     """
-    path = (op.get('check') or {}).get('path')
+    check = op.get('check')
+    if isinstance(check, str):
+        return not subprocess.run(check, shell=True, cwd=str(base),
+                                  capture_output=True).returncode
+    path = (check or {}).get('path')
     if not path:
         return True
     target = base / path
-    return target.exists() if op['check'].get('exists', True) else not target.exists()
+    return (target.exists() if check.get('exists', True)
+            else not target.exists())
 
 
 def _run_prepare(proto, base: Path) -> int:
