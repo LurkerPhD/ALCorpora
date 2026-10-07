@@ -2183,6 +2183,17 @@ def capture_support_files(tests: list[dict], build: Path | str,
     directory`` — a failure naming the header, the include path and nothing
     else).
 
+    The TESTS' own working directories are the last place the same question
+    is asked, and they are the only one where the reading is not named.  A
+    test reads its data by a path RELATIVE to the directory it runs in, so
+    that directory is where a project's test data must be for the suite to
+    work at all — and a file in it that the build does not produce is a
+    configure-time artifact for exactly the reason *include_dirs* is
+    (measured: a ``configure_file`` output a registration configures a
+    project from, and a ``file(COPY)`` of the corpus's own ``inputs/``, 21
+    files, named by no command and no property).  See
+    :func:`_files_nothing_else_accounts_for` for what the build's own
+    directories are left out for.
     """
     build = Path(build).resolve()
     tree = Path(tree_root).resolve() if tree_root else build
@@ -2267,6 +2278,43 @@ def capture_support_files(tests: list[dict], build: Path | str,
             if not src.is_file():
                 continue
             _add(src, src.relative_to(tree).as_posix())
+    # The same question for the TESTS, asked of the one directory a test
+    # registration states it works in.  Everything a test reads by a RELATIVE
+    # path resolves against its working directory — a project's test data
+    # sits beside the executable that reads it — so a file in that directory,
+    # or under one of its subdirectories, that the build does not produce is
+    # a configure-time artifact a replay has no edge for.  Nothing else in
+    # the recording names it: measured on a corpus whose suite reads
+    # ``<cwd>/inputs/*``, the 21 files are named by no command and no
+    # property, only by the sources of the tests themselves.
+    #
+    # A directory the BUILD SYSTEM OWNS — one holding its own bookkeeping —
+    # contributes none of its own files, and the build system's own
+    # subdirectories are never entered.  That is what keeps this to the
+    # project's artifacts: without it the sweep is a copy of the build tree.
+    # Measured: the build directory's own ``CTestTestfile.cmake``, the
+    # caches and the per-run test OUTPUTS (the result files a suite writes
+    # beside itself) came to 21 MB on one corpus; with the build's own
+    # directories left out, 0.8 MB — the four ``configure_file`` headers its
+    # tests actually read.
+    #
+    # So is a directory a registration FILLS FROM THE CORPUS: the input is
+    # the checkout the consumer already has and the registration that copies
+    # it is replayed, so carrying the result would put a copy of the corpus
+    # inside the protocol.  Nothing else is left out — a directory the build
+    # itself fills (an install prefix) is carried, because a replayed build's
+    # own rules are the replay's and may export nothing at all.
+    #
+    # Only an OUT-OF-SOURCE build has this question, for the reason the
+    # caller gives the include directories the same answer: an in-source
+    # build's working directory IS the corpus, so sweeping it would embed
+    # the corpus inside the protocol.
+    if str(build) != str(tree):
+        from_corpus = _dirs_the_tests_fill_from_the_corpus(tests, tree)
+        for d in _test_working_dirs(tests, tree):
+            for src in _files_nothing_else_accounts_for(d, produced,
+                                                        from_corpus):
+                _add(src, src.relative_to(tree).as_posix())
     return [seen[k] for k in sorted(seen)]
 
 
@@ -2274,6 +2322,130 @@ def capture_support_files(tests: list[dict], build: Path | str,
 #: and a Fortran include.  A file one of these names is a text artifact the
 #: build READ rather than made, which is the whole question.
 _INCLUDE_EXTS = frozenset({'.h', '.hpp', '.hh', '.inc', '.fh', '.H'})
+
+#: What a build system writes into ITS OWN directories: the caches and
+#: manifests it regenerates, and the names of the subtrees it keeps them in.
+#: A directory holding one of these is the build's workspace rather than the
+#: project's, so what it holds is either the build's own bookkeeping or a
+#: build product — neither of which a replay has to be handed.  Build-system
+#: facts, not project facts: every one of them is a file the tool below
+#: already names when it decides which backend a directory is.
+_BUILD_BOOKKEEPING = frozenset({
+    'CMakeCache.txt', 'build.ninja', 'rules.ninja', 'cmake_install.cmake',
+    'CTestTestfile.cmake', 'CTestCustom.cmake', '.ninja_log', '.ninja_deps',
+    'cmake.check_cache', 'Makefile', 'CMakeConfigureLog.yaml',
+    'InstallScripts.json',
+})
+_BUILD_SUBTREES = frozenset({'CMakeFiles', 'CMakeScratch', 'Testing'})
+
+
+def _test_working_dirs(tests: list[dict], tree: Path) -> list[Path]:
+    """The directories the registrations RUN in, deduplicated, in the tree.
+
+    The one directory a test states it reads relative to.  A registration
+    that names none has no such directory — CTest runs it in the build
+    directory, which is the build's own and answers nothing — and a
+    working directory outside the tree is the corpus's, which step 3 of the
+    role rule already sent to ``${CORPUS}``.
+    """
+    out: list[Path] = []
+    for t in tests:
+        where = t.get('working_directory')
+        if not where or not str(where).startswith(TREE):
+            continue
+        d = Path(expand_tree(str(where), tree))
+        if not str(d).startswith(str(tree) + os.sep) or not d.is_dir():
+            continue
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def _dirs_the_tests_fill_from_the_corpus(tests: list[dict],
+                                         tree: Path) -> set[Path]:
+    """The directories a test command fills FROM the corpus.
+
+    A command whose argv names a path under the corpus is one whose input is
+    the checkout the consumer already has.  It is replayed verbatim, so
+    whatever it makes out of that input is made again — and carrying the
+    result would embed a copy of the corpus in the protocol, which is the one
+    thing a support file must not be.  Measured: a fixture that copies the
+    corpus's own test data into the build tree, 19 files — one of them
+    6.8 MB, whose bracket argument alone cost a replay 342.2 s of configure.
+
+    The directory such a command NAMES is what it fills, so it is the one to
+    leave out.  A directory a command names with NO corpus path among its
+    inputs is not one of these: an install prefix's content comes from the
+    build's own export rules, which a replayed build does not have.  Measured:
+    a corpus whose replayed install step exported nothing, and whose every
+    find-package registration then had no package to find.
+
+    A directory named only as a FLAG's value (``-S``, ``-B``, a ``-D``
+    definition) is not one of these: the flag is what says whether the
+    command reads it or makes it, and a ``-S<dir>`` is a directory the
+    command has to FIND — which is exactly the case the sweep is for.
+    """
+    out: set[Path] = set()
+    for t in tests:
+        argv = [a for a in (t.get('command') or ()) if isinstance(a, str)]
+        if not any(a.startswith(CORPUS) for a in argv):
+            continue
+        for arg in argv:
+            if arg.startswith('-') or not arg.startswith(TREE):
+                continue
+            d = Path(expand_tree(arg, tree))
+            if d.is_dir():
+                out.add(d)
+    return out
+
+
+def _files_nothing_else_accounts_for(d: Path, produced: set[str],
+                                     from_corpus: set[Path]) -> list[Path]:
+    """Every file under *d* that nothing else accounts for.
+
+    Nothing the build PRODUCES, and nothing a registration FILLS FROM THE
+    CORPUS (*from_corpus*): that directory is a copy of what the consumer
+    already has, remade by the registration the replay runs, so carrying it
+    would embed the corpus in the protocol.
+
+    A file the build's own directories hold is skipped WITH its directory:
+    the build system owns that subtree and everything the project put there
+    at configure time is reachable from elsewhere in it, so descending into
+    one only reaches the build's own intermediates.  The directory *d*
+    itself is not skipped when it is the build's — only its own files are —
+    because a project's test data is routinely placed in a SUBdirectory of
+    the build system's binary directory (measured: ``<cwd>/inputs``, in a
+    binary directory holding ``CTestTestfile.cmake``).
+    """
+    out: list[Path] = []
+    if d in from_corpus:
+        return out
+    for root, dirs, names in os.walk(d):
+        where = Path(root)
+        dirs[:] = [n for n in dirs
+                   if n not in _BUILD_SUBTREES
+                   and (where / n) not in from_corpus]
+        if where != d and _holds_build_bookkeeping(where):
+            dirs[:] = []
+            continue
+        if _holds_build_bookkeeping(where):
+            names = []
+        for n in sorted(names):
+            src = where / n
+            if n in _BUILD_BOOKKEEPING or str(src) in produced:
+                continue
+            if src.is_file():
+                out.append(src)
+    return out
+
+
+def _holds_build_bookkeeping(d: Path) -> bool:
+    """Whether *d* is one of the build system's own directories."""
+    try:
+        return any((d / n).exists()
+                   for n in _BUILD_BOOKKEEPING | _BUILD_SUBTREES)
+    except OSError:
+        return False
 
 
 #: The flags that NAME a dependency file a compiler scan wrote: CMake's own
