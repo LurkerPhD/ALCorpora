@@ -2146,7 +2146,10 @@ def capture_tests(build: Path | str, tree_root: Path | str,
 
 
 def capture_support_files(tests: list[dict], build: Path | str,
-                          tree_root: Path | str) -> list[dict]:
+                          tree_root: Path | str, *,
+                          include_dirs: 'list[str] | tuple[str, ...]' = (),
+                          produced: 'list[str] | tuple[str, ...]' = (),
+                          ) -> list[dict]:
     """Files the registered tests READ that neither compile nor generate.
 
     A test command names three kinds of path, and they must not be treated
@@ -2168,10 +2171,23 @@ def capture_support_files(tests: list[dict], build: Path | str,
 
     Measured on LAPACK: 9 files, ~101 KB.  The registry's own inputs, not a
     copy of the project.
+
+    *include_dirs* is the same question asked of the WHOLE build rather than
+    of the tests: the directories the units' own include flags (``-I``,
+    ``-isystem``) name, in the protocol's own spelling.  A header in one of
+    them that the build does not produce is a CONFIGURE-TIME artifact — a
+    ``configure_file`` output, which a replay has no edge for.  Without it
+    the replay compiles against a tree whose header was never made
+    (measured: a corpus whose ``-I<build>`` held two generated headers, and
+    the replayed build died with ``Fatal Error: arpackicb.h: No such file or
+    directory`` — a failure naming the header, the include path and nothing
+    else).
+
     """
     build = Path(build).resolve()
     tree = Path(tree_root).resolve() if tree_root else build
     seen: dict[str, dict] = {}
+    produced = {str(p) for p in (produced or ())}
 
     def _add(src: Path, dest_rel: str) -> None:
         if dest_rel in seen or not src.is_file():
@@ -2218,9 +2234,46 @@ def capture_support_files(tests: list[dict], build: Path | str,
                 # A bare relative name: the command runs in its working
                 # directory, so the file sits in the tree root.
                 _add(build / value, value)
+    # The same question for the BUILD, asked of the COMPILER's own answer:
+    # the dependency file a scan wrote lists exactly the files the unit READ,
+    # so a file in it that the build does not produce is a configure-time
+    # artifact the replay has no edge for (see the docstring).  Reading the
+    # dependency list rather than scanning the include DIRECTORIES is what
+    # keeps this to what the build actually used: a directory holds the
+    # build's own bookkeeping too (`build.ninja`, the caches, the install
+    # scripts), and a rule that swept a directory captured all of it.
+    # The same question for the BUILD, asked of the DIRECTORIES the units'
+    # own include flags name: a file in one of those that the build does not
+    # produce is a configure-time artifact a replay has no edge for (see the
+    # docstring).  Only files a compiler INCLUDES BY NAME — a header or an
+    # include file — because that is what makes them read at all: the
+    # directory also holds the build's own bookkeeping (`build.ninja`, the
+    # caches, the install scripts) and a FORTRAN module (which the compiler
+    # writes, so it is produced and the filter below drops it anyway).  Only
+    # the directory itself, not its subdirectories: a build that reaches
+    # into one names it by its own flag.
+    for d in include_dirs:
+        # Only a TREE-spelled directory: one under the corpus is answered by
+        # step 3 of the role rule, which is what the extracted `-I` operands
+        # already decided.
+        if not str(d).startswith(TREE):
+            continue
+        cand = Path(expand_tree(str(d), tree))
+        if not str(cand).startswith(str(tree) + os.sep) or not cand.is_dir():
+            continue
+        for src in sorted(cand.iterdir()):
+            if src.suffix not in _INCLUDE_EXTS or str(src) in produced:
+                continue
+            if not src.is_file():
+                continue
+            _add(src, src.relative_to(tree).as_posix())
     return [seen[k] for k in sorted(seen)]
 
 
+#: The extensions a compiler reads BY NAME inside another file — a C header
+#: and a Fortran include.  A file one of these names is a text artifact the
+#: build READ rather than made, which is the whole question.
+_INCLUDE_EXTS = frozenset({'.h', '.hpp', '.hh', '.inc', '.fh', '.H'})
 
 
 #: The flags that NAME a dependency file a compiler scan wrote: CMake's own
@@ -2454,7 +2507,26 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     # re-deriving one from a config field; see :func:`own_roots_for`.
     proto.own_roots = own_roots_for(proto, build, root, project_root)
     proto.tests = capture_tests(build, root, tc.corpus_root)
-    proto.support_files = capture_support_files(proto.tests, build, root)
+    # The DEPENDENCY files the units' own scans wrote, which is the
+    # compiler's record of what each unit read (see
+    # `capture_support_files`).
+    include_dirs: list[str] = []
+    if str(build) != str(root):
+        # Only an OUT-OF-SOURCE build has this question.  An in-source one
+        # has the build directory and the corpus at the same path, so every
+        # include directory under it is the corpus's own and capturing its
+        # headers would embed the corpus inside the protocol — measured: a
+        # corpus whose own sources are its tree gave thousands of "support
+        # files".  It is also the right answer rather than a shortcut: an
+        # in-source replay builds in that same directory, where the
+        # configure-time artifacts already are.
+        for e in proto.compilation:
+            for _flag, operand in _dir_operands(e.command_line()):
+                if operand not in include_dirs:
+                    include_dirs.append(operand)
+    proto.support_files = capture_support_files(
+        proto.tests, build, root, include_dirs=include_dirs,
+        produced=sorted(tc.produced))
     # The install edges the build tree declares, which nothing else records:
     # a build puts a file where a later step looks for it either by LINKING
     # it (a product) or by INSTALLING it, and only the first is in the edge

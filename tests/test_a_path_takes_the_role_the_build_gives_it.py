@@ -294,3 +294,49 @@ def test_the_generated_build_makes_the_other_names(tmp_path: Path):
         f'{run.stdout}{run.stderr}')
 
 
+
+# ── a file in the tree that no edge makes ─────────────────────
+
+def test_a_configure_time_header_reaches_the_protocol(tmp_path: Path):
+    """A header in a build-dir include dir that no edge produces.
+
+    It is carried as CONTENT — the mechanism the test inputs already use —
+    because there is no command to replay: a `configure_file` runs in the
+    project's own CMakeLists, and reimplementing it here would be a second
+    and worse implementation.  Measured: a replayed build died with
+    `Fatal Error: arpackicb.h: No such file or directory`.
+    """
+    from alcorpora.onboard.extract import capture_support_files
+
+    root = tmp_path / 'proj'
+    build = root / 'build'
+    build.mkdir(parents=True)
+    (build / 'config.h').write_text('#define X 1\n', encoding='utf-8')
+    (build / 'a.mod').write_bytes(b'\x00binary')
+    (build / 'build.ninja').write_text('rule cc\n', encoding='utf-8')
+
+    got = capture_support_files([], build, root,
+                                include_dirs=[f'{TREE}/build'])
+    assert {f['path'] for f in got} == {'build/config.h'}, got
+
+
+def test_a_corpus_include_directory_is_not_swept(tmp_path: Path):
+    """Only a TREE-spelled directory: the corpus is already anchored.
+
+    A header under the corpus is named `${CORPUS}/...` wherever a command
+    reads it, so embedding it again would duplicate the corpus inside the
+    protocol.  The role of the DIRECTORY is the boundary, and it is the
+    same role rule every other path gets.
+    """
+    from alcorpora.onboard.extract import capture_support_files
+
+    root = tmp_path / 'proj'
+    build = root / 'build'
+    (root / 'include').mkdir(parents=True)
+    build.mkdir()
+    (root / 'include' / 'shipped.h').write_text('#define Y 1\n',
+                                                encoding='utf-8')
+
+    got = capture_support_files([], build, root,
+                                include_dirs=[f'{CORPUS}/proj/include'])
+    assert got == [], got
