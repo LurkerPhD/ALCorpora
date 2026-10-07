@@ -2305,21 +2305,33 @@ def _corpus_spelling(path: Path, corpus: Path) -> str:
 
 def _tree_or_corpus_spelling(path: Path, root: Path,
                              corpus: Path | None) -> str:
-    """*path* spelled against ``${TREE}`` first, then ``${CORPUS}``, else absolute.
+    """*path* spelled against ``${CORPUS}`` first, then ``${TREE}``, else absolute.
 
-    The plan's one speller, for the plan's own reason: a path under the tree
-    travels with the build; one under the corpus checkout travels with the
-    corpus; one outside both does not move.  TREE is tried FIRST because an
-    out-of-source corpus can have its build tree INSIDE the corpus (so a
-    build path is under both and belongs to the build), and because the order
-    is what makes the answer unambiguous rather than a coin toss.
+    The plan's own speller, for the plan's own reason: the paths a plan names
+    structurally — a case directory, a deck root — are things the verification
+    READS, and a read travels with the CORPUS that ships it rather than with
+    the build tree that is remade.  So ``${CORPUS}`` is tried FIRST.
+
+    The order is load-bearing and was wrong the other way round.  ``${TREE}``
+    is what a build PRODUCES, and a replay is generated into an EMPTY tree
+    holding nothing but what the protocol puts there; a shipped case
+    directory spelled ``${TREE}/...`` then resolves to nothing, and the plan
+    finds no cases to run.  It went unnoticed only because the self-check
+    mirrored the capture tree first, which carried the corpus's case
+    directories where the plan expected them — measured: the minimal samples
+    (whose checkout IS the tree root, so every corpus path is under both
+    anchors) and NASTRAN-95 (whose tree root is its checkout) both named
+    their cases ``${TREE}/verification``.
+
+    ``${TREE}`` remains the fallback, for a read the corpus does not ship —
+    a case directory the build itself generates lives under the build tree
+    and not under the checkout.
     """
-    spelled = _tree_spelling(path, root)
-    if not spelled.startswith('${TREE}'):
-        corpus_spelled = _corpus_spelling(path, corpus) if corpus else spelled
-        if corpus_spelled != spelled:
-            return corpus_spelled
-    return spelled
+    if corpus is not None:
+        spelled = _corpus_spelling(path, corpus)
+        if spelled.startswith('${CORPUS}'):
+            return spelled
+    return _tree_spelling(path, root)
 
 
 def _rule_sections(rules: dict | None) -> list[str]:
@@ -2403,7 +2415,7 @@ def _verification_from_registry(proto: Protocol, build: Path,
                        'there is no stored golden, so this judges stability '
                        'against the corpus\'s own self-check tables'),
         'comment': 'captured from '
-                   + _tree_or_corpus_spelling(build, root, corpus_folder),
+                   + _tree_spelling(build, root),
     }
 
 
@@ -2444,10 +2456,11 @@ def _tiers(proj: Path) -> list[list[Path]]:
 def _find_case_lists(root: Path) -> list[Path]:
     """Every case list *root* declares, in the project's own file names.
 
-    Our own scratch is filtered out.  `.work` holds a MIRROR OF THE WHOLE
-    TREE, so an unfiltered `rglob` finds the project's declaration twice and
-    `_locate` — correctly — refuses as ambiguous.  The refusal is right; the
-    file that provoked it is ours, not the project's.
+    Our own scratch is filtered out.  `.work` is where the proof and the run
+    write, so an unfiltered `rglob` can find a copy of the project's
+    declaration inside it and `_locate` — correctly — refuses as ambiguous.
+    The refusal is right; the file that provoked it is ours, not the
+    project's.
     """
     out: list[Path] = []
     for name in _CASE_LIST_NAMES:

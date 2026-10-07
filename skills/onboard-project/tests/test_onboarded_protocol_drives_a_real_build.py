@@ -53,6 +53,12 @@ def replay(tmp_path_factory):
     Returns ``(fresh_tree, build_dir, generated_text)``.  The fresh tree
     holds the CORPUS's sources and nothing else: the build directory is not
     copied, because reproducing it from the protocol is the whole point.
+
+    The replay's BINARY directory is asked of the replay, not assumed: it is
+    wherever the protocol's own commands ran (``${TREE}/build`` for a CMake
+    corpus, the tree root for a hand-written one), because the build system
+    keeps one binary directory and the verification plan resolves the
+    product under test from it.
     """
     root = tmp_path_factory.mktemp('replay')
     _make_corpus(root)
@@ -70,7 +76,8 @@ def replay(tmp_path_factory):
     assert report.ok, report.summary()
 
     tree = work / 'tree'
-    return tree, work / 'build', (tree / 'CMakeLists.txt').read_text(
+    replay_build = next(tree.rglob('build.ninja')).parent
+    return tree, replay_build, (tree / 'CMakeLists.txt').read_text(
         encoding='utf-8'), report
 
 

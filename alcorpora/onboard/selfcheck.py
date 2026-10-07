@@ -50,11 +50,6 @@ from alcorpora.private_protocol import Protocol, expand_tree
 
 __all__ = ['CheckReport', 'SelfCheckError', 'self_check']
 
-#: Directories never mirrored into the scratch tree: build output from a
-#: previous run, which the replay makes for itself, and anything the replay
-#: would otherwise mistake for a source.
-_SKIP = frozenset({'.git', '__pycache__', '.selfcheck'})
-
 
 class SelfCheckError(RuntimeError):
     """The protocol could not be put to the test at all."""
@@ -155,30 +150,33 @@ def _has_cmake() -> bool:
     return bool(shutil.which('cmake') and shutil.which('ninja'))
 
 
-def _mirror(source: Path, dest: Path) -> None:
-    """A working copy of *source* at *dest*.
+def _binary_directory(protocol: Protocol, scratch: Path,
+                      corpus: Path | str | None) -> Path:
+    """Where a CMake replay of *protocol* should configure its build.
 
-    A COPY, not a link farm, and not for tidiness: a replay WRITES into this
-    tree — generated sources, and objects beside their sources for a build
-    system that puts them there — and a hard link would carry those writes
-    back into the project the protocol was captured from.
+    The directory the protocol's OWN commands run in, when they name exactly
+    one.  A build system keeps one binary directory, and every command it
+    runs records it as ``directory`` — a CMake build puts its units and its
+    registrations under that one place, and the verification plan resolves
+    ``{target}`` from it.  Reproducing it is what makes the replay's registry
+    findable.
+
+    Falls back to the tree root when the units do NOT agree on one directory
+    (a hand-written build with a directory per Makefile), or when the
+    directory they name lies outside the replay's tree — a build that ran
+    out of source would otherwise write its configure output into the capture
+    tree, which the replay only READS.
     """
-    if dest.exists():
-        shutil.rmtree(dest)
-    skip = set(_SKIP)
-    # Our OWN scratch may live inside the tree being mirrored.  A project
-    # whose checkout is the benchmark directory itself — the minimal samples,
-    # whose `CMakeLists.txt` sits at the top with `source/` beside it — is
-    # captured with `tree_root = dest`, so `${dest}/.work/tree` is UNDER
-    # `${dest}`.  Copying that subtree copies the copy, and the copy contains
-    # the copy: measured, `copytree` recursed until the interpreter's stack
-    # ran out (the traceback surfaced inside `fnmatch.filter`).  The subtree
-    # that CONTAINS the destination is the only one that can do this, so it
-    # is the one that gets skipped.
-    if dest.is_relative_to(source):
-        skip.add(dest.relative_to(source).parts[0])
-    shutil.copytree(source, dest, symlinks=True,
-                    ignore=shutil.ignore_patterns(*skip))
+    named = {expand_tree(e.directory, scratch, corpus)
+             for e in protocol.compilation if e.directory}
+    if len(named) != 1:
+        return scratch
+    where = Path(named.pop()).resolve()
+    try:
+        where.relative_to(scratch)
+    except ValueError:
+        return scratch
+    return where
 
 
 def self_check(protocol: Protocol, *, tree: Path | str,
@@ -187,12 +185,38 @@ def self_check(protocol: Protocol, *, tree: Path | str,
                jobs: int = 8) -> CheckReport:
     """Rebuild *protocol* from scratch and compare it to the real build.
 
-    *tree* is what ``${TREE}`` means — the tree the protocol was captured
-    from.  *reference_tree* is where that build's own products are, which is
-    usually the same place; they are separate parameters because a project
-    may build out of source and keep its artifacts in the build tree.
+    *tree* is what the protocol was captured from — the tree ``${TREE}``
+    denoted at capture time.  It is NOT where the replay builds: that tree is
+    EMPTY, and it has to be, because that is the only tree whose shape a
+    consumer has.  See the note below.
+
+    *reference_tree* is where that build's own products are, which is usually
+    the same place; they are separate parameters because a project may build
+    out of source and keep its artifacts in the build tree.
 
     *work_root* is a scratch directory this owns and may delete.
+
+    THE REPLAY'S TREE STARTS EMPTY
+    ------------------------------
+    ``${TREE}`` is the half of a protocol that says what the build PRODUCES;
+    ``${CORPUS}`` is the half it READS.  A consumer gets a clean tree and the
+    corpus checkout, and makes the produced half for itself, so the replay
+    must be generated into exactly that: an empty directory plus the corpus.
+
+    Mirroring the capture tree into the replay's tree — which is what this
+    used to do — is not equivalent, and the difference is a whole class of
+    protocol defect that the self-check then cannot see.  A mirror carries
+    the capture's own build output (generated sources, ``.mod`` files, build
+    trees) and the corpus's shipped files, so a protocol that anchors a READ
+    as ``${TREE}``, or names a source nothing generates, still RESOLVES in
+    the mirror — it compiles against a copy of the very tree it was captured
+    from — and passes.  Measured: a protocol whose source spelled
+    ``${TREE}/files/...`` replays green under the mirror and dies the moment
+    the tree is clean, which is where every real consumer meets it.
+
+    So the question this answers is the consumer's question — "can this
+    protocol rebuild the project in a tree that holds nothing but what the
+    protocol itself puts there" — and not the weaker one a mirror answers.
     """
     if not _has_cmake():
         raise SelfCheckError('cmake and ninja are both needed to replay')
@@ -203,39 +227,41 @@ def self_check(protocol: Protocol, *, tree: Path | str,
 
     work = Path(work_root).resolve()
     scratch = work / 'tree'
-    _mirror(src_tree, scratch)
-
-    # A generated source is one the replay must MAKE before it can compile.
-    # The capture tree holds the finished file — the project's build wrote
-    # it — so leaving it there would let the replay compile the project's
-    # output and pass without ever running the rule that produces it.
-    #
-    # A PRODUCT is the same case and the same vacuity, and it is the one that
-    # hides a whole backend: a make build leaves its archive and executables
-    # BESIDE the sources, so the mirror carries them, and a product whose
-    # command the replay never ran is then "found" — in the copy of the very
-    # file it would be compared against — and reported COMPARED while nothing
-    # built it.  Measured: every product of a make project passed this way.
-    for spelling in ([g['output'] for g in protocol.generated_inputs]
-                     + [p.output for p in protocol.products]):
-        out = Path(expand_tree(spelling, scratch))
-        # Only inside the replay's own tree.  A spelling left absolute names
-        # the capture tree, which the replay READS: deleting there would
-        # destroy the project it is proving something about.
-        try:
-            out.resolve().relative_to(scratch)
-        except ValueError:
-            continue
-        if out.is_file():
-            out.unlink()
+    # EMPTY, and made empty rather than merely created: a `work_root` a
+    # previous run left behind must not seed this one, or the check would be
+    # answering about that run's leftovers.
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir(parents=True)
 
     report = CheckReport(units=len(protocol.compilation),
                          products=len(protocol.products))
-    # No extra declarations: a pure replay of the protocol needs no include
-    # directory and no extra link — the protocol records what the build does.
+    # Everything the replay compiles or links it must make for itself, so
+    # nothing has to be pre-deleted here: the tree holds only what this call
+    # writes (the generated build, its response files, the support files),
+    # and a generated source or a product left in it would be a file the
+    # capture tree has and this one cannot.
+    #
+    # No extra declarations either: a pure replay of the protocol needs no
+    # include directory and no extra link — the protocol records what the
+    # build does.  Only the corpus is supplied, because a path under it is
+    # read rather than remade.
     flat_cmake(protocol, tree=scratch, corpus=corpus)
 
-    build = work / 'build'
+    # The build system's BINARY directory, which is where its own bookkeeping
+    # goes: the cache, and the CTest registry a verification plan finds by
+    # looking under `${TREE}` at the directory the products were built into.
+    # The replay must configure its build THERE, in the same `${TREE}`-relative
+    # place the corpus's own build put it, or the plan resolves `{target}` to a
+    # directory holding no registry.
+    #
+    # Not a cosmetic choice.  Measured on the minimal samples: with the mirror
+    # this directory still held the CAPTURE's `CTestTestfile.cmake` (an
+    # absolute path to the capture's own executable), so §B on the replay ran
+    # the capture's binary and judged the capture against itself — a green
+    # check that could not fail.  With a clean tree the registry has to be the
+    # REPLAY's, which means the replay has to write it where the plan looks.
+    build = _binary_directory(protocol, scratch, corpus)
     build.mkdir(parents=True, exist_ok=True)
     for argv in (
         ['cmake', '-S', str(scratch), '-B', str(build), '-G', 'Ninja'],

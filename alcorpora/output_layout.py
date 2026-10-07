@@ -63,13 +63,15 @@ RESULTS_DIR = 'benchmark_results'
 #: copy — and the substitution it then tried to apply was not in it, so every
 #: case died naming a file the project had all along.
 #:
-#: `.work` is the same hazard at a larger scale.  It holds the proof's scratch
-#: and, under it, a MIRROR OF THE WHOLE TREE — so a search that descends into
-#: it finds a second copy of everything the project has.  Measured while
-#: re-proving a minimal sample: the acceptance search found the suite twice
-#: (`<tree>/verification` and `<tree>/.work/tree/verification`) and refused,
-#: correctly, as ambiguous — the corpus's own rule working as designed against
-#: a file that was ours, not its.
+#: `.work` is the same hazard, and it is OURS twice: it holds the proof's
+#: scratch and the replay tree under it.  Measured while re-proving a minimal
+#: sample, back when that replay tree was a MIRROR of the whole tree: the
+#: acceptance search found the suite twice (`<tree>/verification` and
+#: `<tree>/.work/tree/verification`) and refused, correctly, as ambiguous —
+#: the corpus's own rule working as designed against a file that was ours,
+#: not its.  The replay tree no longer copies the project (`selfcheck` builds
+#: in an EMPTY tree now), so what is skipped here is the proof's own scratch
+#: and whatever a run leaves in it.
 RUN_OUTPUT_DIRS = (RESULTS_DIR, '.work')
 
 

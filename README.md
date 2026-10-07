@@ -137,8 +137,8 @@ ADMIT_ONE_PROJECT(source):
 
     # P7-P8 §A: the build protocol, PROVEN by replaying it
     P7  proto = extract_protocol(build)          # ask the build system's sub-tools
-    P8  self_check(proto)                        # mirror; delete generated parts AND
-                                                 # products; flat_cmake; compare symbols
+    P8  self_check(proto)                        # EMPTY tree + corpus; flat_cmake;
+                                                 # compare each product by symbols
         cannot read / does not replay -> TOOL GAP    # extend the extractor + a test
 
     # P9 the verification protocol, read from the project's OWN declaration
@@ -203,10 +203,12 @@ SEAM(seam_id, what_failed):
 * **P7** extract the protocol — ASK the build system's own sub-tools
   (`ninja -t compdb`, `make -Bn`); never parse the manifest. Which backend is
   chosen by what the tree holds.
-* **P8** PROVE it — mirror the tree, delete the generated sources AND the
-  products (so the replay must MAKE them), generate a build from the protocol
-  ALONE, compile, and compare each product by its DEFINED SYMBOLS. This is
-  what makes the protocol a product rather than a description.
+* **P8** PROVE it — generate the build into an EMPTY tree (plus the corpus
+  checkout, which it reads), from the protocol ALONE, compile, and compare
+  each product by its DEFINED SYMBOLS. The tree is empty on purpose: that is
+  the only shape a consumer has, and a replay that copies the capture tree
+  would let a protocol that anchors a read as a produced path still resolve.
+  This is what makes the protocol a product rather than a description.
 * **P9** read the verification protocol — from the project's OWN statement:
   which acceptance (registered tests | a case list | one directory per case),
   the comparison rules (`drop`/`keep`/`mask`/`rtol`/`atol`), and the facts its
@@ -292,19 +294,19 @@ Protocol  -- problems() must be [] -- (a list, not a raise: every gap at once)
    |
    v
 _prove -> selfcheck.self_check():
-   mirror tree -> delete the generated sources AND THE PRODUCTS
-      (force the replay to MAKE them, not find them)
-   -> flat_cmake -> cmake+ninja -> compare per product
+   EMPTY tree (+ the corpus checkout it READS)
+      -> flat_cmake -> cmake+ninja -> compare each product by symbols
       |- differs -> ExtractionError: REFUSE to hand over the protocol
       `- equal   -> return
 ```
 
-The products are deleted for the same reason as the generated sources: a
-build that leaves them beside its sources leaves them in the mirror too, so a
-product whose command the replay never ran would still be *found* — in the
-copy of the file it is compared against — and reported EQUAL while nothing
-built it. Only spellings inside the replay's own tree are removed; an
-absolute one names the capture tree, which the replay reads.
+The tree is empty for the same reason a consumer's is: a build that leaves
+its products beside its sources, or a protocol that anchors a read as a
+produced path, still *resolves* in a copy of the capture tree — a product
+whose command the replay never ran is *found* in the copy of the file it is
+compared against, and a `${TREE}`-anchored read of a shipped file finds it
+there. A clean tree is the only shape in which either is a real test; what
+the protocol does not put there, nothing does.
 
 ### §A comparison — the criteria
 
