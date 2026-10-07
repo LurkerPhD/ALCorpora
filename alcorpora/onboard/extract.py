@@ -108,6 +108,15 @@ _MODULE_PROVIDES = re.compile(
     r'^\s*module\s+(?!procedure\b)([A-Za-z_]\w*)', re.I | re.M)
 _MODULE_USES = re.compile(r'^\s*use\s+(?:,\s*\w+\s*::\s*)?([A-Za-z_]\w*)',
                           re.I | re.M)
+#: The ANCESTOR a submodule extends: the LAST name in `submodule (a[:b:c])`.
+#: That name is what the unit needs before it can be compiled — the ancestor's
+#: `.smod` — so it is a dependency of the same kind `use` states, told a
+#: different way.  The last name, not the first: `submodule (a:b) c` extends
+#: `b` (which itself extends `a`), and reading `a` would order against the
+#: wrong unit.
+_MODULE_EXTENDS = re.compile(
+    r'^\s*submodule\s*\(\s*([A-Za-z_]\w*(?:\s*:\s*[A-Za-z_]\w*)*)\s*\)',
+    re.I | re.M)
 
 
 class ExtractionError(RuntimeError):
@@ -1186,7 +1195,7 @@ def _absolutise_paths(command: str, directory: str,
 
 
 def _module_edges(src: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """The modules *src* defines and uses, AS THE SOURCE SPELLS THEM.
+    """The modules *src* defines and needs, AS THE SOURCE SPELLS THEM.
 
     Case is KEPT: how a module name is spelled is the language profile's
     business, not this tool's — lowercasing here would be this repo knowing a
@@ -1197,6 +1206,20 @@ def _module_edges(src: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
 
     Read from the source text, because the build system does not record the
     module graph and a build system needs it to order a compile.
+
+    A source needs a module TWO ways, and both are edges of the same graph:
+    by ``use``, and — for a submodule — by being an EXTENSION of it.  The
+    second was missing, and the omission is not cosmetic: measured on a
+    corpus that decomposes its modules into submodules, the replayed build
+    died with
+
+        Fatal Error: Module file 'x.smod' has not been generated
+
+    because the unit that extends ``x`` had no edge to the unit that defines
+    it, so the build was free to compile them in the wrong order (and did,
+    once the replay stopped being a copy of a tree that already held the
+    ``.smod``).  This graph is the only thing that orders a flat build: the
+    compiler's own scan finds ``use`` edges and nothing about submodules.
     """
     try:
         text = src.read_text(encoding='utf-8', errors='replace')
@@ -1204,9 +1227,10 @@ def _module_edges(src: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
         return (), ()
     provides = tuple(dict.fromkeys(m.group(1)
                                    for m in _MODULE_PROVIDES.finditer(text)))
-    uses = tuple(dict.fromkeys(m.group(1)
-                               for m in _MODULE_USES.finditer(text)))
-    return provides, uses
+    names = [m.group(1) for m in _MODULE_USES.finditer(text)]
+    names += [m.group(1).split(':')[-1].strip()
+              for m in _MODULE_EXTENDS.finditer(text)]
+    return provides, tuple(dict.fromkeys(names))
 
 
 # ── the link half ─────────────────────────────────────────────
