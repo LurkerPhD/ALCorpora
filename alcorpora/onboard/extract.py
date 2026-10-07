@@ -1398,6 +1398,264 @@ def _links_to(target: Path) -> list[Path]:
     return out
 
 
+# ── the install half ──────────────────────────────────────────
+
+def _installs(tc: Toolchain, support_files: 'list[dict] | None' = None) -> list[dict]:
+    """The install edges the build tree declares, as ``{source, dst}`` pairs.
+
+    A build has two ways to put a file where a later step looks for it: it
+    LINKS it (a product) or it INSTALLS it.  Only the first is in the edge
+    list, so an install is invisible to everything that reads the graph — a
+    compile database, the products, the generated sources.
+
+    What installs is the build system's own driver, and it is not a build
+    edge: it RE-RUNS the script the configure step wrote, so the files it
+    writes are declared nowhere else.  Measured: a suite whose first
+    registration runs that driver (a FIXTURE the rest require) exited
+    non-zero, the runner reported every one of its 18 cases CRASHED, and the
+    tree's own installed package config named a library file that did not
+    exist.
+
+    So the edges are read from the DRIVER'S OWN RECORDING — the install
+    script in the build tree — and not from the install declarations in the
+    project's build files.  The declarations are the source form, and making
+    the recorded edges out of them means resolving generator expressions,
+    components, and the three shapes a declaration has that name no file at
+    all (an exported target set, a directory, a code fragment).  The
+    configure step has already done exactly that, and its answer is the one
+    the build actually runs; re-deriving it here would be a second, worse
+    implementation of a build system's install rules.
+
+    The script the driver runs is followed through its OWN ``include``
+    directives, so what is recorded is the edge set the driver would
+    execute, not every install script that happens to sit in the tree (a
+    project's test corpora configure sub-builds, whose scripts are present
+    and which the driver never runs).
+
+    Only the two facts a reader cannot derive are kept: the file, and where
+    under the prefix it lands.  The prefix and the destination root are the
+    DRIVER's variables (its `--prefix` and `DESTDIR`), so a destination is
+    recorded relative to them and the replay's own prefix decides the rest.
+
+    An edge that copies a DIRECTORY TREE is carried as one, with its own
+    type, because it is not a file edge and no file rule can express it: the
+    source is a directory whose CONTENTS land in the destination (measured:
+    ``file(INSTALL DESTINATION ".../include" TYPE DIRECTORY
+    FILES ".../include/")``).  A tree the CORPUS ships is the one such edge
+    that can be replayed; a tree the BUILD fills (the module directory a
+    compiler writes into) is the replay's own content, which its own build
+    makes where it needs it.
+
+    And only an edge the replay can actually SATISFY is kept.  The driver
+    stops at the first source it cannot find, so one recorded edge naming a
+    file the replay does not have turns the whole install into a failure —
+    and a build tree holds plenty of such files: an install that copies a
+    file the CONFIGURE step wrote (an exported package config, a substituted
+    header) names a file that is no edge of the graph and no part of the
+    checkout.  Whether a file under the build tree is one of those is already
+    answered elsewhere and is read, not re-decided: a product's own output
+    (:attr:`Toolchain.produced`), or a file the protocol already carries
+    (*support_files*, which the replay writes at its tree-relative place).
+    A source OUTSIDE the build tree is the corpus's or the machine's, and is
+    whatever the role rule says it is.  An IN-SOURCE build has no such
+    question to ask — its build directory and its checkout are one path — so
+    those edges are answered by the role rule too.
+    """
+    build = Path(tc.build)
+    top = build / 'cmake_install.cmake'
+    if not top.is_file():
+        return []
+    written = {str(f.get('path') or '') for f in (support_files or ())}
+    # The same guard the one role rule applies, and for its reason: an
+    # IN-SOURCE build has the build directory and the checkout at one path,
+    # so "under the build directory" says nothing and every shipped file
+    # would be asked a question about the build's own output.  Such a build's
+    # paths are answered by the rule itself.
+    out_of_source = str(tc.build) != str(tc.root)
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for script in _install_scripts(top):
+        try:
+            text = script.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        for rule in _install_rules(text):
+            dst = rule['dst']
+            f = rule['file']
+            if not dst or not f:
+                continue
+            src = Path(f)
+            # A relative operand resolves against the directory of the
+            # script that names it, which is the convention CMake writes.
+            if not src.is_absolute():
+                src = script.parent / src
+            src = Path(os.path.normpath(src))
+            if rule['type'] == 'DIRECTORY':
+                spelled = tc.in_tree_space(src)
+                # What the corpus ships travels; what the build fills is
+                # content the replay's own build makes for itself.
+                if not spelled.startswith(CORPUS):
+                    continue
+                # The trailing slash is the difference between "the
+                # directory" and "its contents", which is the whole meaning
+                # of this edge.
+                if f.replace('\\', '/').endswith('/'):
+                    spelled += '/'
+                out.append({'source': spelled, 'dst': dst,
+                            'type': 'directory'})
+                continue
+            if out_of_source and tc._beneath(src, tc.build) is not None:
+                # Under the build directory: the replay has it only if it is
+                # an edge it runs or a file the protocol hands it.
+                rel = tc._beneath(src, tc.root)
+                # Asked of the RESOLVED path because that is how the produced
+                # set is keyed: a name the build makes as a LINK to another of
+                # its own outputs (`lib.so` → `lib.so.1.2`) resolves to the
+                # output it points at, and it is the same file either way.
+                made = (str(tc.to_abs(src)) in tc.produced
+                        or str(src) in tc.produced)
+                if rel is None:
+                    if not made:
+                        continue
+                    spelled = tc.anchor_spelling(src) or str(src)
+                elif made or str(rel) in written:
+                    # A file the protocol carries: the replay writes it at its
+                    # tree-relative place, so that is where it is.
+                    spelled = TREE if rel == '.' else \
+                        f'{TREE}/{escape_tree(rel)}'
+                else:
+                    continue
+            else:
+                spelled = tc.in_tree_space(src)
+            key = (spelled, dst)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({'source': spelled, 'dst': dst})
+    return out
+
+
+#: `include(...)` of another install script: how the driver reaches the
+#: subdirectory scripts, and therefore how this follows the same edge set.
+_INSTALL_INCLUDE_RE = re.compile(r'^\s*include\s*\(\s*"([^"]+)"\s*\)', re.M)
+
+#: The keywords `file(INSTALL ...)` takes.  Everything between one keyword
+#: and the next belongs to it, which is what lets the arguments be read
+#: without re-implementing the command's own grammar.
+_INSTALL_KEYWORDS = frozenset({
+    'DESTINATION', 'TYPE', 'FILES', 'RENAME', 'PERMISSIONS', 'CONFIGURATIONS',
+    'COMPONENT', 'NAMELINK_COMPONENT', 'OPTIONAL', 'EXCLUDE_FROM_ALL',
+    'NAMELINK_ONLY', 'NAMELINK_SKIP', 'MESSAGE_NEVER', 'FOLLOW_SYMLINK_CHAIN',
+    'FILE_PERMISSIONS', 'DIRECTORY_PERMISSIONS',
+})
+
+#: Where a destination starts, once the driver's own variables are taken off:
+#: the prefix is the `--prefix` the driver is invoked with, and DESTDIR wraps
+#: it, so what remains is the part the build DECLARES.
+_INSTALL_PREFIX_VARS = ('$ENV{DESTDIR}', '${CMAKE_INSTALL_PREFIX}')
+
+
+def _install_scripts(top: Path) -> list[Path]:
+    """*top* and every install script it includes, transitively."""
+    out: list[Path] = []
+    queue = [top]
+    seen: set[str] = set()
+    while queue:
+        script = queue.pop(0)
+        if str(script) in seen or not script.is_file():
+            continue
+        seen.add(str(script))
+        out.append(script)
+        try:
+            text = script.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        for m in _INSTALL_INCLUDE_RE.finditer(text):
+            inc = Path(m.group(1))
+            queue.append(inc if inc.is_absolute() else script.parent / inc)
+    return out
+
+
+#: One CMake argument: a quoted string, a bracket argument, or a bare word.
+#: Quoted forms are matched WHOLE so a parenthesis inside one cannot be read
+#: as the end of the call, and a bare word excludes them so the balance below
+#: is only ever counting the call's own.
+_CMAKE_ARG_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|\[\[(.*?)\]\]|([^\s()]+)',
+                           re.S)
+
+
+def _cmake_arguments(text: str, i: int) -> list[str]:
+    """The argument list of the call whose '(' *text* already passed."""
+    args: list[str] = []
+    depth = 1
+    while i < len(text):
+        m = _CMAKE_ARG_RE.match(text, i)
+        if m:
+            if m.group(1) is not None:
+                args.append(re.sub(r'\\(.)', r'\1', m.group(1)))
+            elif m.group(2) is not None:
+                args.append(m.group(2))
+            else:
+                args.append(m.group(3))
+            i = m.end()
+            continue
+        ch = text[i]
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                return args
+        i += 1
+    return args
+
+
+def _install_rules(text: str) -> list[dict]:
+    """Every ``file(INSTALL ...)`` in *text*, one entry per file it writes.
+
+    Each entry is ``{file, dst, type}``: what is copied, where under the
+    prefix it lands, and whether it is one file or a directory tree.  A
+    directory edge's destination is the destination itself — the tree's
+    contents land in it — while a file's carries the file's own name.
+    """
+    out: list[dict] = []
+    i = 0
+    while True:
+        m = re.compile(r'\bfile\s*\(\s*INSTALL\b').search(text, i)
+        if m is None:
+            break
+        argv = _cmake_arguments(text, m.end())
+        i = m.end() + 1
+        fields: dict[str, list[str]] = {}
+        keyword = ''
+        for tok in argv:
+            if tok in _INSTALL_KEYWORDS:
+                keyword = tok
+                fields.setdefault(keyword, [])
+            elif keyword:
+                fields[keyword].append(tok)
+        files = [f for f in (fields.get('FILES') or ()) if f]
+        if not files:
+            continue
+        kind = (fields.get('TYPE') or ['FILE'])[0].upper()
+        # RENAME names the ONE file it accompanies, so it is read only there.
+        rename = (fields.get('RENAME') or [''])[0] if len(files) == 1 else ''
+        dest = (fields.get('DESTINATION') or [''])[0]
+        # The destination as the build declares it: the driver's own
+        # variables come off here, because the replay's prefix is its own.
+        for var in _INSTALL_PREFIX_VARS:
+            dest = dest.replace(var, '')
+        dest = dest.lstrip('/').rstrip('/')
+        for f in files:
+            if kind == 'DIRECTORY':
+                out.append({'file': f, 'dst': dest, 'type': 'DIRECTORY'})
+                continue
+            name = rename or Path(f).name
+            out.append({'file': f, 'dst': f'{dest}/{name}' if dest else name,
+                        'type': kind})
+    return out
+
+
 # ── the generated half ────────────────────────────────────────
 
 def _generated(tc: Toolchain) -> list[dict]:
@@ -2197,6 +2455,11 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     proto.own_roots = own_roots_for(proto, build, root, project_root)
     proto.tests = capture_tests(build, root, tc.corpus_root)
     proto.support_files = capture_support_files(proto.tests, build, root)
+    # The install edges the build tree declares, which nothing else records:
+    # a build puts a file where a later step looks for it either by LINKING
+    # it (a product) or by INSTALLING it, and only the first is in the edge
+    # list.  See `_installs`.
+    proto.installs = _installs(tc, proto.support_files)
     return proto
 
 

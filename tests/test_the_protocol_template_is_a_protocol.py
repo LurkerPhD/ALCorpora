@@ -27,7 +27,7 @@ _TEMPLATE = (Path(__file__).resolve().parents[1] / 'skills'
 #: should be absent or empty.
 _SECTIONS = ('protocol_version', 'capture', 'compile_commands',
              'generated_inputs', 'products', 'build', 'prepare', 'own_roots',
-             'tests', 'support_files', 'comment')
+             'tests', 'support_files', 'installs', 'comment')
 
 
 def _template() -> dict:

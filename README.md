@@ -88,7 +88,8 @@ alcorpora/
   volatiles.py          measure what two runs of one binary DISAGREE on
   onboard/
     extract.py          read a protocol OUT of a built tree (ninja/CMake);
-                        capture_verification; own_roots; prepare; tests; support_files
+                        capture_verification; own_roots; prepare; tests;
+                        support_files; installs
     make_extract.py     the make backend (make -Bn)
     selfcheck.py        §A: rebuild from the protocol and compare
   verify/
@@ -286,8 +287,11 @@ a built tree
    |- produced set : decides each path's SPELLING (must be known before spelling)
    |- own_roots    : which units are the project's own (.gitmodules / cache _SOURCE_DIR)
    |- tests        : ctest --show-only=json-v1
-   `- support_files: files a test READS that are neither compiled nor generated
-                     (carried as CONTENT)
+   |- support_files: files a test READS that are neither compiled nor generated
+   |                 (carried as CONTENT)
+   `- installs     : the edge that puts a tree file where a later step looks
+                     for it, which no compile database, product or generated
+                     input records (read from the build tree's own install script)
    |
    v
 Protocol  -- problems() must be [] -- (a list, not a raise: every gap at once)

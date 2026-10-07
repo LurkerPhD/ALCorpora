@@ -481,6 +481,46 @@ class Protocol:
     #: results and are deliberately absent: writing them would hand the
     #: suite a run it did not perform.
     support_files: list[dict] = field(default_factory=list)
+    #: Installs the build declares: the rule that WRITES a tree file nobody
+    #: compiles, links or generates.
+    #:
+    #: A product is what the build LINKS; an install is the other way a build
+    #: puts a file where a later step looks for it.  The build system's own
+    #: install driver (``cmake --install <build> --prefix <dir>``) re-runs the
+    #: script the configure step wrote, so the files it writes are declared
+    #: nowhere a compile database, a product or ``generated_inputs`` can see —
+    #: and a replay, whose generated build was never configured, writes
+    #: nothing at all.  Measured: a suite whose first case runs the install
+    #: driver (a FIXTURE the rest require) exited non-zero, which made the
+    #: runner report every one of its 18 cases CRASHED and the tree's own
+    #: installed package config named a library file that did not exist.
+    #:
+    #: Each entry is ``{dst, source}``:
+    #:
+    #:   * ``source`` — a PATH, spelled like every other path.  Under
+    #:     ``${TREE}`` it is a file the replay MAKES (a product it links, or
+    #:     a file it writes), so the edge DEPENDS on it; absolute or under
+    #:     ``${CORPUS}`` it is a file the corpus ships and the edge only
+    #:     READS.  It is a path and not a stem because what is copied is a
+    #:     FILE: a shared library is installed under the versioned name the
+    #:     linker wrote, and under the shorter names the SONAME gives it, and
+    #:     those links belong to the product (``Product.links``), so naming
+    #:     the stem would re-derive a name the recording already states.
+    #:   * ``dst`` — where it goes, under the prefix the install driver is
+    #:     invoked with.  ``${DESTDIR}`` and the prefix are the driver's OWN
+    #:     variables, so directory replacement happens at the command's own
+    #:     prefix, exactly as the build system does it.
+    #:
+    #: Recorded from the build tree's own install script, which is where the
+    #: DRIVER's real edges are: the declarations in the project's build files
+    #: are the source form, and resolving them (generator expressions,
+    #: components, ``install(EXPORT)``/``install(DIRECTORY)``/``install(CODE
+    #: ...)``) is what the configure step already did.  Reading the script
+    #: keeps this to the one fact the replay cannot derive, and does not make
+    #: a second, worse implementation of a build system's install rules.
+    #:
+    #: Empty means the build installs nothing, which is most of them.
+    installs: list[dict] = field(default_factory=list)
     #: WHERE the protocol was captured from and what that tree IS.  Facts a
     #: compile database cannot carry, and which a consumer MUST NOT guess:
     #: ``tree`` is what ``${TREE}`` denotes (an out-of-source build's tree is
@@ -573,6 +613,7 @@ class Protocol:
             'own_roots': list(self.own_roots or ()),
             'tests': list(self.tests or ()),
             'support_files': list(self.support_files or ()),
+            'installs': [dict(x) for x in (self.installs or ())],
             'comment': self.comment or '',
         }
 
@@ -622,6 +663,7 @@ class Protocol:
             own_roots=tuple(d.get('own_roots') or ()),
             tests=list(d.get('tests') or ()),
             support_files=list(d.get('support_files') or ()),
+            installs=[dict(x) for x in (d.get('installs') or ())],
             capture=dict(d.get('capture') or {}),
             build=normalise_build(d.get('build')),
             prepare=list(d.get('prepare') or ()),
@@ -731,4 +773,14 @@ class Protocol:
                 bad.append(
                     f'prepare[{i}]: a prepare op with no `run` can never '
                     f'satisfy its own check')
+        for i, op in enumerate(self.installs):
+            for name in ('source', 'dst'):
+                if not op.get(name):
+                    bad.append(
+                        f'installs[{i}] has no {name!r} — an edge that names '
+                        f'neither what to write nor where to put it cannot '
+                        f'be replayed')
+            why = check_tree_invariant(str(op.get('source') or ''))
+            if why:
+                bad.append(f'installs[{i}].source: {why}')
         return bad

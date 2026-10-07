@@ -77,7 +77,8 @@ alcorpora/
   volatiles.py          测量同一个二进制的两次运行**在哪些行上不一致**
   onboard/
     extract.py          从已构建的树里读出协议(ninja/CMake);
-                        capture_verification;own_roots;prepare;tests;support_files
+                        capture_verification;own_roots;prepare;tests;
+                        support_files;installs
     make_extract.py     make 后端(make -Bn)
     selfcheck.py        §A:从协议重建并比对
   verify/
@@ -247,7 +248,9 @@ SEAM(seam_id, what_failed):
    |- produced 集  : 决定每条路径的**拼写**(必须在拼写之前算出来)
    |- own_roots    : 哪些 unit 是项目自己的(.gitmodules / cache 的 _SOURCE_DIR)
    |- tests        : ctest --show-only=json-v1
-   `- support_files: 测试**要读**、但既不编译也不生成的文件(以**内容**携带)
+   |- support_files: 测试**要读**、但既不编译也不生成的文件(以**内容**携带)
+   `- installs     : 把树里的文件放到"后续步骤会去找"的位置的那条边,编译库/
+                     产物/generated 都不记录它(从构建树自己的 install 脚本读出)
    |
    v
 Protocol  -- problems() 必须 == [] -- (是 list,不是 raise:一次给全部缺口)

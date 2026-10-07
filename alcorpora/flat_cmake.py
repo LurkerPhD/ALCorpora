@@ -511,6 +511,61 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
             if props:
                 lines.append(f'set_tests_properties("{name}" PROPERTIES '
                              + ' '.join(props) + ')')
+
+    # ── the installs ──
+    # A build that can be generated must also be INSTALLABLE the way the
+    # project installs itself.  The build system's install driver RE-RUNS the
+    # script its configure step wrote, so a replay — whose generated build was
+    # never configured — has no such script and writes nothing at all, while
+    # the registrations that require an installed tree (the runner's FIXTURE
+    # mechanism, a consumer project that calls its package finder) then read
+    # an empty prefix.  Measured: the install case exited non-zero, the runner
+    # reported all 18 of the tree's cases CRASHED, and the tree's own
+    # installed package config named a library file that did not exist.
+    #
+    # So the recording goes back in as what it was: a DECLARED INSTALL RULE.
+    # Declaring it rather than copying the files at build time is what keeps
+    # the replay's own build from gaining an install step the project does not
+    # have — the files appear where the recorded destination says, when the
+    # driver is invoked with a prefix, exactly as in the project's build.
+    #
+    # A rule takes `DESTINATION` (a directory) and `FILES`/`RENAME` (where it
+    # comes from and what it is called there), which is the same shape the
+    # recorded edge is, spelled the way the generator that writes the script
+    # spells it.
+    #
+    # A source under `${TREE}` is a file the replay MAKES; anywhere else it is
+    # a file the corpus ships, which the replay only reads.  A source that is
+    # a name a PRODUCT is reachable by is copied from the product itself: that
+    # name is created by the product's own edge (a link), and naming it here
+    # would make an edge depend on a file no rule declares.
+    if getattr(protocol, 'installs', None):
+        by_link: dict[str, str] = {}
+        for p in protocol.products:
+            for link in p.links:
+                by_link[_expand(link, tree, corpus)] = \
+                    _expand(p.output, tree, corpus)
+        for op in protocol.installs:
+            src = str(op.get('source') or '')
+            dst = str(op.get('dst') or '').lstrip('/')
+            if not src or not dst:
+                continue
+            if str(op.get('type') or '').lower() == 'directory':
+                # A directory TREE: its contents land in the destination, so
+                # the trailing slash is part of the edge and there is no name
+                # to give it.
+                lines.append(f'install(DIRECTORY '
+                             f'"{_cmake_string(_expand(src, tree, corpus))}" '
+                             f'DESTINATION "{_cmake_string(dst)}")')
+                continue
+            src = _expand(src, tree, corpus)
+            # The link's own name is the file's name at the destination; what
+            # is READ is the product the link points at, because that file is
+            # the one an edge declares.
+            read = by_link.get(src, src)
+            lines.append(f'install(FILES "{_cmake_string(read)}" '
+                         f'DESTINATION "{_cmake_string(str(Path(dst).parent))}" '
+                         f'RENAME "{_cmake_string(Path(dst).name)}")')
     return '\n'.join(lines) + '\n'
 
 
