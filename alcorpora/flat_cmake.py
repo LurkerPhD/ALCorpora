@@ -796,6 +796,29 @@ def _shell_arg(command: str) -> str:
 _SHELL_OPERATORS = frozenset({'&&', '||', ';', '|', '&', '>', '>>', '<',
                               '2>', '2>>', '<<', '<<<'})
 
+#: The tokens a build system wraps a command in as a shell no-op — `: && X && :`
+#: means exactly `X`.  Stripped from both ends wherever a command is read.
+_SHELL_WRAPPERS = (':', '&&', '||')
+
+
+def _shell_tokens(command: str) -> list[str] | None:
+    """*command*'s tokens without the wrapper no-ops, or ``None``.
+
+    The one shell-idiosyncratic token stripped here is a LEADING or TRAILING
+    ``:`` (the shell's own no-op, which build systems wrap a command in to
+    keep its exit status — `: && X && :` means exactly `X`).  A ``:`` in the
+    middle is left alone, because there it would be a real command.
+    """
+    try:
+        toks = shlex.split(command)
+    except ValueError:
+        return None
+    while toks and toks[0] in _SHELL_WRAPPERS:
+        toks = toks[1:]
+    while toks and toks[-1] in _SHELL_WRAPPERS:
+        toks = toks[:-1]
+    return toks or None
+
 
 def _command_argv(command: str) -> list[str] | None:
     """*command* as argv, or ``None`` when it genuinely needs a shell.
@@ -808,23 +831,9 @@ def _command_argv(command: str) -> list[str] | None:
     A plain command has no operators and no need for a shell, and emitting it
     as separate arguments is strictly better: the shell would have done
     nothing but exec it.
-
-    The one shell-idiosyncratic token stripped here is a LEADING or TRAILING
-    ``:`` (the shell's own no-op, which build systems wrap a command in to
-    keep its exit status — `: && X && :` means exactly `X`).  A ``:`` in the
-    middle is left alone, because there it would be a real command.
     """
-    try:
-        toks = shlex.split(command)
-    except ValueError:
-        return None
-    if not toks:
-        return None
-    while toks and toks[0] in (':', '&&', '||'):
-        toks = toks[1:]
-    while toks and toks[-1] in (':', '&&', '||'):
-        toks = toks[:-1]
-    if not toks:
+    toks = _shell_tokens(command)
+    if toks is None:
         return None
     if any(t in _SHELL_OPERATORS for t in toks):
         return None                  # a real shell line: keep the shell
@@ -982,21 +991,67 @@ def _relink_with_cxx_driver(text: str, link_driver: str) -> str:
     need it is harmless (the runtime is present); omitting it where it is
     needed fails the build.
 
+    The command is read as the SEGMENTS the shell would run, because a
+    recorded link is often a CHAIN rather than a bare command: a build system
+    wraps it in its own no-op and appends the target's post-link steps to the
+    same line —
+
+        : && gfortran ... @{objects} -o .../dnsimp ... \\
+          && cd .../build && cmake -E copy .../testA.mtx testA.mtx
+
+    — and only the LINK segment is this rule's business.  Asking "does this
+    command need a shell?" and leaving a YES alone conflated HOW a command is
+    delivered with WHAT it contains; measured on a real corpus's
+    ``TESTS/dnsimp``, the chain kept its Fortran driver while its objects
+    became C++, and the link died with libstdc++'s ``DSO missing from command
+    line`` — one shape the whole-command path never reached, while the
+    neighbouring single-command link of the same corpus was rewritten.
+    A segment driven by a Fortran compiler that is not COMPILING (`-c`) is a
+    link, and takes the C++ driver; every other segment is re-emitted as it
+    was recorded.
+
     Nothing changes when the recorded driver is not a Fortran one: a C++
     driver already carries the C++ runtime, and a command driven by neither
     (``ar``) is not a link this rule has anything to say about.
     """
-    toks = _command_argv(text)
-    if toks is None:                 # a real shell line: leave it to the shell
+    toks = _shell_tokens(text)
+    if toks is None:
         return text
-    family = _fortran_family_of(toks[0])
+    #: The chain as (operator, argv) pairs — the operator that PRECEDES each
+    #: segment, `''` for the first one.
+    segments: list[tuple[str, list[str]]] = [('', [])]
+    for tok in toks:
+        if tok in _SHELL_OPERATORS:
+            segments.append((tok, []))
+        else:
+            segments[-1][1].append(tok)
+    if not any(_relink_argv(argv, link_driver) for _, argv in segments):
+        return text
+    out: list[str] = []
+    for op, argv in segments:
+        if op:
+            out.append(op)
+        out.append(shlex.join(argv))
+    return ' '.join(out)
+
+
+def _relink_argv(argv: list[str], link_driver: str) -> bool:
+    """Rewrite *argv* as a C++ link when that is what it is; report whether.
+
+    A segment that compiles (`-c`) is not a link, and one driven by something
+    that is not a Fortran compiler (`cd`, `cmake -E copy`, `ar`) has no
+    Fortran driver to swap.
+    """
+    if not argv or '-c' in argv:
+        return False
+    family = _fortran_family_of(argv[0])
     if family is None:
-        return text
-    toks[0] = link_driver
+        return False
+    argv[0] = link_driver
     runtime = _flag_table().get('runtime_libs', {}).get(family, '')
     if runtime:
-        toks.append(runtime)
-    return shlex.join(toks)
+        argv.append(runtime)
+    return True
 
 
 def _fortran_family_of(driver: str) -> str | None:
