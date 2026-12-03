@@ -1110,6 +1110,7 @@ def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
     started = time.monotonic()
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     proc = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True,
+                          errors='replace',
                           timeout=max(plan.run.case_timeout_s * max(len(cases), 1),
                                       60))
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
