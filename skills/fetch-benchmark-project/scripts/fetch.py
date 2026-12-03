@@ -418,7 +418,8 @@ def _measured_drops(plan, env, work: Path) -> list:
     # difference the rules did not account for is a different kind of thing,
     # and a `drop` pattern cannot express it.  It is left for the seam.
     return [volatiles.drop_pattern(v.shape) for v in left
-            if not v.shape.startswith('<')]
+            if not v.shape.startswith('<')
+            and not volatiles.is_degenerate_shape(v.shape)]
 
 
 def _with_drops(plan, drops: list):

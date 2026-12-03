@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
@@ -212,7 +213,7 @@ class Golden:
 #: was accepted and ignored, and a `facts` object with the wrong nesting was
 #: accepted and did nothing.  A key nobody reads is not a declaration.
 _ASSERTION_KEYS = {
-    'artifact': {'kind', 'path', 'exists', 'non_empty'},
+    'artifact': {'kind', 'path', 'exists', 'non_empty', 'forbid'},
     'text_lockstep': {'kind', 'produced', 'reference', 'drop', 'keep', 'mask',
                       'rtol', 'atol'},
     'field_assertion': {'kind', 'produced', 'reference', 'model', 'drop',
@@ -235,6 +236,48 @@ def _assertion_key_problems(i: int, a: dict) -> list[str]:
     return [f'assertions[{i}] ({a["kind"]}) has key(s) {extra} that the '
             f'mechanism does not read; it reads {sorted(known)} — a key '
             f'nobody reads changes nothing']
+
+
+_CANARY_NUMBERS = ('  1.23456E+02', '  3.14159')
+_CANARY_PATH = '  /some/unrelated/path'
+
+
+def _assertion_pattern_problems(i: int, a: dict) -> list[str]:
+    """Reject invalid or overbroad regexes on ``drop`` and ``forbid``."""
+    bad: list[str] = []
+    kind = a.get('kind')
+    if kind in ('text_lockstep', 'field_assertion'):
+        for j, pat in enumerate(a.get('drop') or ()):
+            if not isinstance(pat, str):
+                bad.append(f'assertions[{i}].drop[{j}] must be a string')
+                continue
+            try:
+                rx = re.compile(pat)
+            except re.error as exc:
+                bad.append(f'assertions[{i}].drop[{j}] invalid regex '
+                           f'{pat!r}: {exc}')
+                continue
+            if any(rx.search(s) for s in _CANARY_NUMBERS):
+                bad.append(f'assertions[{i}].drop[{j}] ({pat!r}) is too '
+                           f'broad: it matches bare numeric result lines')
+            elif rx.search(_CANARY_PATH):
+                bad.append(f'assertions[{i}].drop[{j}] ({pat!r}) is too '
+                           f'broad: it matches arbitrary path lines')
+    if kind == 'artifact' and 'forbid' in a:
+        forbid = a['forbid']
+        if not isinstance(forbid, (list, tuple)):
+            bad.append(f'assertions[{i}].forbid must be a list of regexes')
+        else:
+            for j, pat in enumerate(forbid):
+                if not isinstance(pat, str):
+                    bad.append(f'assertions[{i}].forbid[{j}] must be a string')
+                    continue
+                try:
+                    re.compile(pat)
+                except re.error as exc:
+                    bad.append(f'assertions[{i}].forbid[{j}] invalid regex '
+                               f'{pat!r}: {exc}')
+    return bad
 
 
 @dataclass
@@ -488,6 +531,7 @@ class VerificationPlan:
                            f'would render is not one the mechanism knows')
                 continue
             bad.extend(_assertion_key_problems(i, a))
+            bad.extend(_assertion_pattern_problems(i, a))
 
         for where, why in self._spelling_problems():
             bad.append(f'{where}: {why}')

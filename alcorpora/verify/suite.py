@@ -865,6 +865,14 @@ def _check_assertions(plan, env: Env, case: Case) -> CaseResult | None:
             if a.get('non_empty') and path.stat().st_size == 0:
                 return CaseResult(case.id, 'diff', 0.0,
                                   f'({path.name} is empty)')
+            forbid = a.get('forbid') or ()
+            if forbid:
+                text = path.read_text(encoding='utf-8', errors='replace')
+                for pat in forbid:
+                    if re.search(pat, text):
+                        return CaseResult(
+                            case.id, 'diff', 0.0,
+                            f'({path.name} matched forbid: {pat})')
         elif kind == 'text_lockstep':
             produced = Path(resolve(a['produced'], env, case))
             golden = Path(resolve(a['reference'], env, case))

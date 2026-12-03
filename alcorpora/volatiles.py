@@ -123,6 +123,11 @@ def _literal_as_regex(piece: str) -> str:
     return re.sub(r' +', r'\\s+', esc)
 
 
+def is_degenerate_shape(shape: str) -> bool:
+    """True when *shape* has no literal anchor text (only ``#``, ``@``, spaces)."""
+    return re.sub(r'[#@\s]+', '', shape) == ''
+
+
 def drop_pattern(shape: str) -> str:
     """A `drop` regex matching a line of exactly this SHAPE.
 
