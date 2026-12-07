@@ -236,10 +236,56 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     #
     # The ORDER among units is still ours: a custom command has no dependency
     # of its own, so a unit DEPENDS on the object of every module it uses.
-    provider: dict[str, str] = {}
+    def _flag_dirs(cmd: str, prefixes: tuple[str, ...]) -> list[str]:
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            return []
+        found: list[str] = []
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            matched = False
+            for pfx in prefixes:
+                if tok == pfx and i + 1 < len(argv):
+                    found.append(_expand(argv[i + 1], tree, corpus))
+                    i += 2
+                    matched = True
+                    break
+                if tok.startswith(pfx) and len(tok) > len(pfx):
+                    found.append(_expand(tok[len(pfx):], tree, corpus))
+                    i += 1
+                    matched = True
+                    break
+            if not matched:
+                i += 1
+        return found
+
+    providers: dict[str, list[str]] = {}
+    mod_out_dirs: dict[str, set[str]] = {}
+    search_dirs: dict[str, set[str]] = {}
     for e in selection.entries:
         for mod in e.provides:
-            provider.setdefault(mod.casefold(), e.stem)
+            providers.setdefault(mod.casefold(), []).append(e.stem)
+        cmds = e.command_line() + ' ' + (e.preprocess or '')
+        j_dirs = set(_flag_dirs(cmds, ('-J',)))
+        if not j_dirs:
+            j_dirs = {_expand(e.directory, tree, corpus)}
+        mod_out_dirs.setdefault(e.stem, set()).update(j_dirs)
+        search_dirs.setdefault(e.stem, set()).update(
+            _flag_dirs(cmds, ('-I', '-J', '-isystem')))
+
+    def _resolve_owner(mod_key: str, consumer_stem: str) -> str | None:
+        cands = [s for s in providers.get(mod_key, ()) if s != consumer_stem]
+        if not cands:
+            return None
+        if len(cands) > 1:
+            want = search_dirs.get(consumer_stem, set())
+            for cand in cands:
+                if mod_out_dirs.get(cand, set()) & want:
+                    return cand
+        return cands[0]
+
     by_stem, by_object = _entries_index(selection.entries, tree, corpus)
     # A generated header produced by a build-time tool must not become a
     # dependency of the units that build that tool, or Ninja rejects the cycle.
@@ -257,8 +303,8 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         for e in selection.entries:
             u_deps = dep_graph.setdefault(_unit_output(e, tree, corpus), set())
             for mod in e.uses:
-                owner = provider.get(mod.casefold())
-                if owner is not None and owner != e.stem and owner in by_stem:
+                owner = _resolve_owner(mod.casefold(), e.stem)
+                if owner is not None and owner in by_stem:
                     for o in by_stem[owner]:
                         u_deps.add(_unit_output(o, tree, corpus))
         for h in generated_headers:
@@ -285,8 +331,8 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         out = _unit_output(e, tree, corpus)
         deps = [_expand(e.file, tree, corpus)]
         for mod in e.uses:
-            owner = provider.get(mod.casefold())
-            if owner is not None and owner != stem and owner in by_stem:
+            owner = _resolve_owner(mod.casefold(), stem)
+            if owner is not None and owner in by_stem:
                 deps += [_unit_output(o, tree, corpus) for o in by_stem[owner]]
         lines.append(f'# {stem} ({e.language or "?"})')
         # A unit the build compiles in TWO steps (a scanned source: preprocess

@@ -1,0 +1,117 @@
+"""Tests for multi-provider module disambiguation and build-tree corpus symlinks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from alcorpora.flat_cmake import flat_cmake
+from alcorpora.onboard.extract import capture_support_files
+from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
+
+
+def test_duplicate_module_provider_picks_matching_search_dir(tmp_path: Path):
+    proto = Protocol(
+        compilation=[
+            CompileEntry(
+                directory='${TREE}/build',
+                command='gfortran -J${TREE}/build/v1/mod -c ${CORPUS}/v1/vec.F90 -o ${TREE}/build/v1/vec.o',
+                file='${CORPUS}/v1/vec.F90',
+                output='${TREE}/build/v1/vec.o',
+                stem='v1/vec',
+                provides=('vector_mod',),
+                language='fortran',
+            ),
+            CompileEntry(
+                directory='${TREE}/build',
+                command='gfortran -J${TREE}/build/v2/mod -c ${CORPUS}/v2/vec.F90 -o ${TREE}/build/v2/vec.o',
+                file='${CORPUS}/v2/vec.F90',
+                output='${TREE}/build/v2/vec.o',
+                stem='v2/vec',
+                provides=('vector_mod',),
+                language='fortran',
+            ),
+            CompileEntry(
+                directory='${TREE}/build',
+                command='gfortran -I${TREE}/build/v2/mod -c ${CORPUS}/v2/test_vec.F90 -o ${TREE}/build/v2/test_vec.o',
+                file='${CORPUS}/v2/test_vec.F90',
+                output='${TREE}/build/v2/test_vec.o',
+                stem='v2/test_vec',
+                uses=('vector_mod',),
+                language='fortran',
+            ),
+        ],
+    )
+    tree = tmp_path / 'replay'
+    corpus = tmp_path / 'corpus'
+    cmake = Path(flat_cmake(proto, tree=tree, corpus=corpus)).read_text(encoding='utf-8')
+    block = cmake.split(f'OUTPUT "{tree}/build/v2/test_vec.o"')[1].split('VERBATIM)')[0]
+    assert f'DEPENDS "{tree}/build/v2/vec.o"' in block
+    assert f'DEPENDS "{tree}/build/v1/vec.o"' not in block
+
+
+def test_build_tree_symlink_to_corpus_is_captured(tmp_path: Path):
+    corpus = tmp_path / 'corpus'
+    tbl = corpus / 'tables' / 'tab1'
+    tbl.parent.mkdir(parents=True)
+    tbl.write_text('data\n', encoding='utf-8')
+
+    tree = tmp_path / 'tree'
+    build = tree / 'build'
+    (build / 'tables').mkdir(parents=True)
+    (build / 'test').mkdir(parents=True)
+    link = build / 'tables' / 'tab1'
+    link.symlink_to(tbl)
+
+    got = capture_support_files(
+        [{'name': 't1', 'command': [f'{TREE}/build/test/t1.x'], 'working_directory': f'{TREE}/build/test'}],
+        build, tree, corpus_root=corpus,
+        pre_test_files={link.resolve(), (build / 'tables').resolve()},
+    )
+    assert any(
+        f == {'path': 'build/tables/tab1', 'symlink': '${CORPUS}/tables/tab1'}
+        for f in got
+    ), got
+
+
+def test_shared_library_product_depends_on_linked_shared_libs(tmp_path: Path):
+    proto = Protocol(
+        compilation=[
+            CompileEntry(
+                directory='${TREE}/build',
+                command='gfortran -fPIC -c ${CORPUS}/a.f90 -o ${TREE}/build/a.o',
+                file='${CORPUS}/a.f90',
+                output='${TREE}/build/a.o',
+                stem='a',
+                language='fortran',
+            ),
+            CompileEntry(
+                directory='${TREE}/build',
+                command='gfortran -fPIC -c ${CORPUS}/b.f90 -o ${TREE}/build/b.o',
+                file='${CORPUS}/b.f90',
+                output='${TREE}/build/b.o',
+                stem='b',
+                language='fortran',
+            ),
+        ],
+        products=[
+            Product(
+                output='${TREE}/build/liba.so',
+                kind='archive',
+                shared=True,
+                stems=('a',),
+                command='gfortran -shared ${TREE}/build/a.o -o ${TREE}/build/liba.so',
+            ),
+            Product(
+                output='${TREE}/build/libb.so',
+                kind='archive',
+                shared=True,
+                stems=('b',),
+                libs=('${TREE}/build/liba.so',),
+                command='gfortran -shared ${TREE}/build/b.o ${TREE}/build/liba.so -o ${TREE}/build/libb.so',
+            ),
+        ],
+    )
+    tree = tmp_path / 'replay'
+    cmake = Path(flat_cmake(proto, tree=tree, corpus=tmp_path / 'corpus')).read_text(encoding='utf-8')
+    block = cmake.split(f'OUTPUT "{tree}/build/libb.so"')[1].split('VERBATIM)')[0]
+    assert f'DEPENDS "{tree}/build/liba.so"' in block

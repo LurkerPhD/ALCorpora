@@ -826,10 +826,10 @@ def _raw_entries(tc: Toolchain) -> list[dict]:
     """
     own = tc.build / 'compile_commands.json'
     rules = tc.rules_with('_COMPILER__')
-    if own.is_file():
-        entries = json.loads(own.read_text(encoding='utf-8'))
-    elif rules:
+    if rules:
         entries = tc.compdb(rules)
+    elif own.is_file():
+        entries = json.loads(own.read_text(encoding='utf-8'))
     else:
         raise ExtractionError(
             'the build has no compile rules: neither a '
@@ -1461,7 +1461,7 @@ def _products(tc: Toolchain, by_object: dict[str, str],
             # it may be one this protocol does not build.
             stems=tuple(objects),
             object_ids=tuple(object_ids),
-            libs=tuple(libs) if kind == 'exe' else (),
+            libs=tuple(libs) if (kind == 'exe' or shared) else (),
             command=cmd,
             directory=tc.dir_spelling(tc.build),
             # The response files THIS command reads, by the path it spells.
@@ -2677,6 +2677,25 @@ def capture_support_files(tests: list[dict], build: Path | str,
                             copy_src = _match_corpus_copy(entry)
                             if copy_src is not None:
                                 seen[rel] = {'path': rel, 'copy_from': copy_src}
+    if (pre_test_files is not None and corpus_abs is not None
+            and str(build) != str(tree) and build.is_dir()):
+        for walk_root, dirs, names in os.walk(build):
+            w = Path(walk_root)
+            dirs[:] = [n for n in sorted(dirs)
+                       if n != '.git' and n not in _BUILD_SUBTREES]
+            for n in sorted(names):
+                entry = w / n
+                if not entry.is_symlink() or entry.resolve() not in pre_test_files:
+                    continue
+                target = entry.resolve()
+                if target == corpus_abs or str(target).startswith(
+                        str(corpus_abs) + os.sep):
+                    rel = entry.relative_to(tree).as_posix()
+                    seen.setdefault(rel, {
+                        'path': rel,
+                        'symlink': escape_roots(
+                            str(target), [(corpus_abs, CORPUS)]),
+                    })
     return [seen[k] for k in sorted(seen)]
 
 
