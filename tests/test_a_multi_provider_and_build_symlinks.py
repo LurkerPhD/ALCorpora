@@ -115,3 +115,36 @@ def test_shared_library_product_depends_on_linked_shared_libs(tmp_path: Path):
     cmake = Path(flat_cmake(proto, tree=tree, corpus=tmp_path / 'corpus')).read_text(encoding='utf-8')
     block = cmake.split(f'OUTPUT "{tree}/build/libb.so"')[1].split('VERBATIM)')[0]
     assert f'DEPENDS "{tree}/build/liba.so"' in block
+
+
+def test_self_provided_module_does_not_depend_on_other_provider(tmp_path: Path):
+    proto = Protocol(
+        compilation=[
+            CompileEntry(
+                directory='${TREE}/build',
+                command='gfortran -c ${CORPUS}/a_driver.F90 -o ${TREE}/build/a_driver.o',
+                file='${CORPUS}/a_driver.F90',
+                output='${TREE}/build/a_driver.o',
+                stem='a_driver',
+                provides=('test_suites',),
+                uses=('test_suites',),
+                language='fortran',
+            ),
+            CompileEntry(
+                directory='${TREE}/build',
+                command='gfortran -c ${CORPUS}/b_driver.F90 -o ${TREE}/build/b_driver.o',
+                file='${CORPUS}/b_driver.F90',
+                output='${TREE}/build/b_driver.o',
+                stem='b_driver',
+                provides=('test_suites',),
+                uses=('test_suites',),
+                language='fortran',
+            ),
+        ],
+    )
+    tree = tmp_path / 'replay'
+    cmake = Path(flat_cmake(proto, tree=tree, corpus=tmp_path / 'corpus')).read_text(encoding='utf-8')
+    block_a = cmake.split(f'OUTPUT "{tree}/build/a_driver.o"')[1].split('VERBATIM)')[0]
+    block_b = cmake.split(f'OUTPUT "{tree}/build/b_driver.o"')[1].split('VERBATIM)')[0]
+    assert 'b_driver.o' not in block_a
+    assert 'a_driver.o' not in block_b

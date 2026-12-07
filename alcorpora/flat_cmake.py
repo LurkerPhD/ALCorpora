@@ -276,8 +276,8 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
             _flag_dirs(cmds, ('-I', '-J', '-isystem')))
 
     def _resolve_owner(mod_key: str, consumer_stem: str) -> str | None:
-        cands = [s for s in providers.get(mod_key, ()) if s != consumer_stem]
-        if not cands:
+        cands = providers.get(mod_key, ())
+        if not cands or consumer_stem in cands:
             return None
         if len(cands) > 1:
             want = search_dirs.get(consumer_stem, set())
