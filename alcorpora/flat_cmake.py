@@ -970,7 +970,9 @@ def _command_line(command: str) -> str:
     argv = _command_argv(command)
     if argv is None:
         return f'  COMMAND sh -c "{_shell_arg(command)}"'
-    return '  COMMAND ' + ' '.join(f'"{_cmake_string(a)}"' for a in argv)
+    return '  COMMAND ' + ' '.join(
+        f'"{_cmake_string(a).replace(chr(34), chr(92) + chr(34))}"'
+        for a in argv)
 
 
 #: The marker of CMake's own Fortran dependency bookkeeping, appended to the

@@ -172,3 +172,20 @@ def test_product_dir_corpus_copy_is_captured(tmp_path: Path):
         'path': 'build/fem/src/elements.def',
         'copy_from': '${CORPUS}/src/elements.def',
     }]
+
+
+def test_command_line_escapes_embedded_double_quotes(tmp_path: Path):
+    proto = Protocol(
+        compilation=[
+            CompileEntry(
+                directory='${TREE}/build',
+                command=r'gfortran -cpp -DGIT_VERSION_INFO=\"v5.0.0\" -c ${CORPUS}/ver.f90 -o ${TREE}/build/ver.o',
+                file='${CORPUS}/ver.f90',
+                output='${TREE}/build/ver.o',
+                stem='ver',
+                language='fortran',
+            ),
+        ],
+    )
+    cmake = Path(flat_cmake(proto, tree=tmp_path / 'replay', corpus=tmp_path / 'corpus')).read_text(encoding='utf-8')
+    assert r'"-DGIT_VERSION_INFO=\"v5.0.0\""' in cmake
