@@ -3260,12 +3260,16 @@ def _verification_from_registry(proto: Protocol, build: Path,
     # whatever the machine happens to have, and `problems()` refuses exactly
     # that.
     suite_jobs = int((rules or {}).get('suite_jobs') or 0)
+    case_timeout = int((rules or {}).get('case_timeout_s') or 60)
+    suite_exclude = str((rules or {}).get('suite_exclude') or '')
     argv = ['ctest']
     if suite_jobs:
         argv += ['-j', '{jobs}']
-    argv += ['-V', '--timeout', '60']
+    if suite_exclude:
+        argv += ['-E', suite_exclude]
+    argv += ['-V', '--timeout', str(case_timeout)]
     run: dict = {'kind': 'suite', 'argv': argv, 'cwd': '{target}',
-                 'exit_accept': [0], 'case_timeout_s': 60}
+                 'exit_accept': [0], 'case_timeout_s': case_timeout}
     if suite_jobs:
         run['jobs'] = suite_jobs
     # The assertions this shape can honestly make, from what the project
@@ -3300,10 +3304,13 @@ def _verification_from_registry(proto: Protocol, build: Path,
                     r'(?P<failed>\d+)\s+tests failed out of\s+'
                     r'(?P<total>\d+)'},
          'require_min': {'total': 1}, 'require_zero': ['failed']})
+    cases: dict = {'kind': 'build_system_tests', 'tests': 'protocol.tests'}
+    if suite_exclude:
+        cases['exclude_pattern'] = suite_exclude
     return {
         'plan_version': 1,
         'target': {'kind': 'tree'},
-        'cases': {'kind': 'build_system_tests', 'tests': 'protocol.tests'},
+        'cases': cases,
         'inputs': {},
         'staging': [],
         'run': run,
@@ -3579,6 +3586,12 @@ def _corpus_rules(declaration: Path | str | None) -> dict:
     if isinstance(raw.get('suite_jobs'), int) and not isinstance(
             raw['suite_jobs'], bool):
         found['suite_jobs'] = int(raw['suite_jobs'])
+    if (isinstance(raw.get('case_timeout_s'), int)
+            and not isinstance(raw['case_timeout_s'], bool)
+            and raw['case_timeout_s'] > 0):
+        found['case_timeout_s'] = int(raw['case_timeout_s'])
+    if isinstance(raw.get('suite_exclude'), str) and raw['suite_exclude']:
+        found['suite_exclude'] = raw['suite_exclude']
     return found
 
 

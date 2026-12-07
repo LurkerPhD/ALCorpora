@@ -688,8 +688,15 @@ def _discover_registered(spec, env: Env, plan) -> list[Case]:
     system's runner.
     """
     tests = env.protocol_tests or []
-    return [_make_case(t.get('name', f'case{i}'), Path(), env, plan)
-            for i, t in enumerate(tests)]
+    exclude_raw = spec.get('exclude_pattern') or ''
+    exclude_pat = re.compile(exclude_raw) if exclude_raw else None
+    out: list[Case] = []
+    for i, t in enumerate(tests):
+        name = t.get('name', f'case{i}')
+        if exclude_pat is not None and exclude_pat.search(name):
+            continue
+        out.append(_make_case(name, Path(), env, plan))
+    return out
 
 
 # ── staging ───────────────────────────────────────────────────
