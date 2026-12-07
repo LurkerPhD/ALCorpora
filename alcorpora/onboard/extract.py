@@ -1800,11 +1800,13 @@ def _generated(tc: Toolchain) -> tuple[list[dict], list[dict]]:
     SPELLING would ask twice for one file, which is the misalignment the
     count check in :meth:`Toolchain.commands_for` exists to refuse.
     """
+    rule_of = {path: rule for path, rule in tc.targets()}
     pairs: dict[str, str] = {}
-    for path, rule in tc.targets():
+    gen_exts = SOURCE_EXTS | _INCLUDE_EXTS
+    for path, rule in rule_of.items():
         if rule != 'CUSTOM_COMMAND':
             continue
-        if Path(path).suffix not in SOURCE_EXTS:
+        if Path(path).suffix not in gen_exts:
             continue
         pairs.setdefault(str(tc.to_abs(path)), path)
     if not pairs:
@@ -1817,6 +1819,22 @@ def _generated(tc: Toolchain) -> tuple[list[dict], list[dict]]:
     spelled = [sp for _, sp in ordered]
     commands = tc.commands_for(spelled)
     inputs = tc.inputs_many(spelled)
+
+    def _expand_phony_deps(raw_deps: list[str]) -> list[str]:
+        resolved: list[str] = []
+        queue = list(raw_deps)
+        seen_phony: set[str] = set()
+        while queue:
+            cur = queue.pop(0)
+            if rule_of.get(cur) == 'phony':
+                if cur in seen_phony:
+                    continue
+                seen_phony.add(cur)
+                ex, od = tc.inputs_many([cur])[0]
+                queue.extend([*ex, *od])
+            else:
+                resolved.append(cur)
+        return resolved
 
     out: list[dict] = []
     configure_sources: list[dict] = []
@@ -1834,7 +1852,7 @@ def _generated(tc: Toolchain) -> tuple[list[dict], list[dict]]:
         # The rule's inputs are what must re-run it, deduped because the two
         # spellings of one edge give its inputs twice.
         depends = sorted({tc.in_tree_space(tc.to_abs(t))
-                          for t in (*explicit, *order)})
+                          for t in _expand_phony_deps([*explicit, *order])})
         out.append({
             'output': tc.in_tree_space(abs_out),
             'command': tc.in_tree_space_cmd(command),
@@ -2976,7 +2994,8 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
         # generated sources and the link products.  (An `-o *.o` filter gave
         # the compile objects and silently nothing else: measured, all 3489
         # generated sources and all 65 products came out absolute.)
-        if (rule == 'CUSTOM_COMMAND' and Path(path).suffix in SOURCE_EXTS):
+        if (rule == 'CUSTOM_COMMAND'
+                and Path(path).suffix in (SOURCE_EXTS | _INCLUDE_EXTS)):
             produced.add(str(tc.to_abs(path)))
         elif any(k in rule for k in (*_LINK_EXE, *_LINK_LIB)):
             produced.add(str(tc.to_abs(path)))
