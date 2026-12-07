@@ -272,6 +272,9 @@ def _clean_stale_products(src: Path, tree_subdir: str, log: str) -> str:
     return log
 
 
+_PRE_TEST_FILES: dict[Path, set[Path]] = {}
+
+
 def native(src: Path, args) -> tuple[bool, str, list]:
     """Build and test the project the way IT builds — steps 1 and 2.
 
@@ -298,7 +301,18 @@ def native(src: Path, args) -> tuple[bool, str, list]:
             # supposed to prevent it.
             return False, log, declared
     log = _clean_stale_products(src, args.tree_subdir, log)
-    for line in (args.configure, args.build, args.test):
+    for idx, line in enumerate((args.configure, args.build, args.test)):
+        if idx == 2 and line:
+            snap_root = (src / args.tree_subdir) if getattr(args, 'tree_subdir', None) else (src / 'build')
+            if not snap_root.is_dir():
+                snap_root = src
+            pre_test: set[Path] = set()
+            for p in snap_root.rglob('*'):
+                if '.git' in p.parts:
+                    continue
+                if p.is_file() or p.is_symlink():
+                    pre_test.add(p.resolve())
+            _PRE_TEST_FILES[src.resolve()] = pre_test
         if not line:
             continue
         cmd = line.replace('{src}', str(src))
@@ -442,7 +456,8 @@ def prove_legal(dest: Path, src: Path, build: Path, number: int,
                 src_name: str, remedies: 'list | None' = None,
                 facts: 'Path | dict | None' = None,
                 declaration: Path | None = None,
-                notes: str = 'fetched from source') -> Proof:
+                notes: str = 'fetched from source',
+                pre_test_files: 'set[Path] | None' = None) -> Proof:
     """Steps 3-4: the pipeline.  Returns what happened; records nothing.
 
     Recording is the CALLER's, because a caller that can open a seam may
@@ -467,9 +482,13 @@ def prove_legal(dest: Path, src: Path, build: Path, number: int,
         # the checkout -- are spelled against it rather than left absolute.
         # `project_root=src` is the checkout itself, still needed for
         # `.gitmodules`/`own_roots`.
-        proto, report = extract_and_prove(build, tree_root=src,
-                                          work_root=work, project_root=src,
-                                          corpus_folder=dest)
+        pre_test = (pre_test_files if pre_test_files is not None
+                    else _PRE_TEST_FILES.pop(src.resolve(), None))
+        proto, report = extract_and_prove(
+            build, tree_root=src,
+            work_root=work, project_root=src,
+            corpus_folder=dest,
+            pre_test_files=pre_test)
     except ExtractionError as exc:
         return Proof(False, 'A',
                      '§A failed (the protocol does not replay the project):\n'

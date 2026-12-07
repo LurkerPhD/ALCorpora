@@ -2404,6 +2404,7 @@ def capture_support_files(tests: list[dict], build: Path | str,
                           include_dirs: 'list[str] | tuple[str, ...]' = (),
                           produced: 'list[str] | tuple[str, ...]' = (),
                           corpus_root: Path | str | None = None,
+                          pre_test_files: 'set[Path] | None' = None,
                           ) -> list[dict]:
     """Files the registered tests READ that neither compile nor generate.
 
@@ -2492,6 +2493,8 @@ def capture_support_files(tests: list[dict], build: Path | str,
     def _add(src: Path, dest_rel: str) -> None:
         if dest_rel in seen or not src.is_file():
             return
+        if pre_test_files is not None and src.resolve() not in pre_test_files:
+            return
         copy_src = _match_corpus_copy(src)
         if copy_src is not None:
             seen[dest_rel] = {'path': dest_rel, 'copy_from': copy_src}
@@ -2512,6 +2515,9 @@ def capture_support_files(tests: list[dict], build: Path | str,
         try:
             data = raw.decode('utf-8')
         except UnicodeDecodeError:
+            return
+        if len(raw) > 262144:
+            seen[dest_rel] = {'path': dest_rel, 'copy_from': str(src.resolve())}
             return
         seen[dest_rel] = {'path': dest_rel, 'content': data}
 
@@ -2624,6 +2630,9 @@ def capture_support_files(tests: list[dict], build: Path | str,
             if corpus_abs is not None:
                 for entry in sorted(d.iterdir()):
                     if entry.is_symlink():
+                        if (pre_test_files is not None
+                                and entry.resolve() not in pre_test_files):
+                            continue
                         target = entry.resolve()
                         if target == corpus_abs or str(target).startswith(
                                 str(corpus_abs) + os.sep):
@@ -2791,7 +2800,8 @@ def extract_protocol(build_dir: Path | str, *,
                      project_root: Path | str | None = None,
                      corpus_folder: Path | str | None = None,
                      prepare: 'list[dict] | None' = None,
-                     cfg: dict | None = None) -> Protocol:
+                     cfg: dict | None = None,
+                     pre_test_files: 'set[Path] | None' = None) -> Protocol:
     """Read a whole protocol out of *build_dir* and PROVE it, whoever built it.
 
     The proof is not optional and it is not a separate step a caller can
@@ -2830,7 +2840,8 @@ def extract_protocol(build_dir: Path | str, *,
     """
     build = Path(build_dir).resolve()
     proto = _read_and_fill(build, tree_root, comment, project_root,
-                           corpus_folder, cfg=cfg, prepare=prepare)
+                           corpus_folder, cfg=cfg, prepare=prepare,
+                           pre_test_files=pre_test_files)
     if not verify:
         return proto
     _prove(proto, build, tree_root, work_root, project_root=project_root,
@@ -2842,7 +2853,8 @@ def _read_and_fill(build: Path, tree_root: Path | str | None, comment: str,
                    project_root: Path | str | None,
                    corpus_folder: Path | str | None, *,
                    cfg: dict | None = None,
-                   prepare: 'list[dict] | None' = None) -> Protocol:
+                   prepare: 'list[dict] | None' = None,
+                   pre_test_files: 'set[Path] | None' = None) -> Protocol:
     """``_read`` plus the two sections no compile database can carry.
 
     ONE implementation, because there are two entry points into the
@@ -2864,7 +2876,8 @@ def _read_and_fill(build: Path, tree_root: Path | str | None, comment: str,
     with a guess (a `--tree-root` one level off silently re-roots thousands
     of generated sources).  The skill fills `capture`; the flow reads it.
     """
-    proto = _read(build, tree_root, comment, project_root, corpus_folder)
+    proto = _read(build, tree_root, comment, project_root, corpus_folder,
+                  pre_test_files=pre_test_files)
     tree = Path(tree_root).resolve() if tree_root else infer_tree_root(build)
     proto.capture = {
         'tree': str(tree),
@@ -2881,7 +2894,8 @@ def _read_and_fill(build: Path, tree_root: Path | str | None, comment: str,
 def _read(build: Path, tree_root: Path | str | None,
           comment: str,
           project_root: Path | str | None = None,
-          corpus_folder: Path | str | None = None) -> Protocol:
+          corpus_folder: Path | str | None = None, *,
+          pre_test_files: 'set[Path] | None' = None) -> Protocol:
     """The protocol, from whichever way this tree can be read.
 
     Two shapes are read here and they are the same shape: ASK THE BUILD
@@ -2892,7 +2906,7 @@ def _read(build: Path, tree_root: Path | str | None,
     """
     if _is_ninja_tree(build):
         return _read_ninja(build, tree_root, comment, project_root,
-                           corpus_folder)
+                           corpus_folder, pre_test_files=pre_test_files)
     from .make_extract import extract_make_protocol, make_directories
     if make_directories(build):
         try:
@@ -2963,7 +2977,8 @@ def _what_the_tree_is(build: Path) -> str:
 def _read_ninja(build: Path, tree_root: Path | str | None,
                 comment: str,
                 project_root: Path | str | None = None,
-                corpus_folder: Path | str | None = None) -> Protocol:
+                corpus_folder: Path | str | None = None, *,
+                pre_test_files: 'set[Path] | None' = None) -> Protocol:
     """The protocol of a ninja or CMake build tree."""
     root = (Path(tree_root).resolve() if tree_root
             else infer_tree_root(build))
@@ -3054,7 +3069,8 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
                     include_dirs.append(operand)
     proto.support_files = capture_support_files(
         proto.tests, build, root, include_dirs=include_dirs,
-        produced=sorted(tc.produced), corpus_root=tc.corpus_root)
+        produced=sorted(tc.produced), corpus_root=tc.corpus_root,
+        pre_test_files=pre_test_files)
     existing_support = {s['path'] for s in proto.support_files}
     for cs in configure_sources:
         if cs['path'] not in existing_support:
@@ -3123,6 +3139,7 @@ def extract_and_prove(build_dir: Path | str, *,
                       jobs: int = 8,
                       project_root: Path | str | None = None,
                       corpus_folder: Path | str | None = None,
+                      pre_test_files: 'set[Path] | None' = None,
                       ) -> tuple[Protocol, 'CheckReport']:
     """Extract, prove, and hand back BOTH the protocol and the evidence.
 
@@ -3140,7 +3157,7 @@ def extract_and_prove(build_dir: Path | str, *,
     """
     build = Path(build_dir).resolve()
     proto = _read_and_fill(build, tree_root, comment, project_root,
-                           corpus_folder)
+                           corpus_folder, pre_test_files=pre_test_files)
     work = (Path(work_root).resolve() if work_root
             else build.parent / '.selfcheck')
     report = _prove(proto, build, tree_root, work,
