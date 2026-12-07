@@ -201,6 +201,7 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     # a replay possible at all, and leaving it out is a build that dies on
     # one missing file among thousands.
     generated = _generated_rules(protocol, tree, corpus)
+    always_generated = _always_generated_rules(protocol, tree, corpus)
     generated_headers = [out for out, _cmd, _deps in generated
                          if Path(out).suffix in _INCLUDE_EXTS]
     if generated:
@@ -439,6 +440,18 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         outputs = ' '.join(f'"{_cmake_string(_expand(p.output, tree, corpus))}"'
                            for p in protocol.products)
         lines.append(f'add_custom_target(_replay ALL DEPENDS {outputs})')
+    if always_generated:
+        for idx, (out, command, depends) in enumerate(always_generated):
+            lines.append(f'add_custom_target(_replay_post_{idx} ALL')
+            lines.append(f'  COMMAND "${{CMAKE_COMMAND}}" -E make_directory '
+                         f'"{_cmake_string(str(Path(out).parent))}"')
+            lines.append(_command_line(command))
+            for dep in depends:
+                lines.append(f'  DEPENDS "{_cmake_string(dep)}"')
+            lines.append('  VERBATIM)')
+            cmd_wd = _leading_cd_dir(command)
+            if cmd_wd:
+                work_dirs.add(cmd_wd)
     lines.append('')
 
     # The working directories the edges above run in, made at CONFIGURE time.
@@ -877,12 +890,46 @@ def _generated_rules(protocol: Protocol, tree: str,
     """
     seen: dict[str, tuple] = {}
     for g in protocol.generated_inputs:
+        if g.get('always'):
+            continue
         out = _expand(g['output'], tree, corpus)
         if out in seen:
             continue
         depends = [_expand(d, tree, corpus) for d in (g.get('depends') or ())]
         seen[out] = (out, _expand(g['command'], tree, corpus), depends)
     return [seen[k] for k in sorted(seen)]
+
+
+def _always_generated_rules(protocol: Protocol, tree: str,
+                            corpus: str | None = None) -> list[tuple]:
+    """``(output, command, depends)`` for post-product staging rules."""
+    seen: dict[str, tuple] = {}
+    for g in protocol.generated_inputs:
+        if not g.get('always'):
+            continue
+        out = _expand(g['output'], tree, corpus)
+        if out in seen:
+            continue
+        depends = [_expand(d, tree, corpus) for d in (g.get('depends') or ())]
+        seen[out] = (out, _expand(g['command'], tree, corpus), depends)
+    return [seen[k] for k in sorted(seen)]
+
+
+def _leading_cd_dir(command: str) -> str | None:
+    """Working directory named by a leading ``cd <dir> && ...`` shell step."""
+    stripped = command.strip()
+    if not stripped.startswith('cd '):
+        return None
+    head, sep, _ = stripped.partition('&&')
+    if not sep:
+        return None
+    try:
+        tokens = shlex.split(head.strip())
+    except ValueError:
+        return None
+    if len(tokens) == 2 and tokens[0] == 'cd':
+        return tokens[1]
+    return None
 
 
 def _shell_arg(command: str) -> str:

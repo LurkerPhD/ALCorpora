@@ -197,6 +197,14 @@ class Toolchain:
             self._targets = out
         return self._targets
 
+    def default_inputs(self) -> frozenset[str]:
+        """Target names reachable from the default ``all`` target."""
+        try:
+            text = self.run('-t', 'inputs', 'all')
+        except ExtractionError:
+            return frozenset()
+        return frozenset(line for line in text.splitlines() if line)
+
     def rules_with(self, needle: str) -> list[str]:
         """The distinct rule names containing *needle*, sorted."""
         return sorted({r for _, r in self.targets() if needle in r})
@@ -1820,16 +1828,6 @@ def _generated(tc: Toolchain) -> tuple[list[dict], list[dict]]:
         if Path(path).suffix not in gen_exts:
             continue
         pairs.setdefault(str(tc.to_abs(path)), path)
-    if not pairs:
-        return [], []
-    ordered = sorted(pairs.items())
-    # Asked by the spelling `targets()` reported, not by the resolved path: a
-    # target has exactly the name its build system gave it, and asking for
-    # the absolute form fails on any generator that did not declare one.  The
-    # resolved path is for identity, not for asking.
-    spelled = [sp for _, sp in ordered]
-    commands = tc.commands_for(spelled)
-    inputs = tc.inputs_many(spelled)
 
     def _expand_phony_deps(raw_deps: list[str]) -> list[str]:
         resolved: list[str] = []
@@ -1849,29 +1847,95 @@ def _generated(tc: Toolchain) -> tuple[list[dict], list[dict]]:
 
     out: list[dict] = []
     configure_sources: list[dict] = []
-    for (abs_out, _), command, (explicit, order) in zip(ordered, commands,
-                                                        inputs):
-        if not command:
-            p = Path(abs_out)
-            try:
-                rel = p.relative_to(tc.root).as_posix()
-                text = p.read_text(encoding='utf-8')
-            except (ValueError, OSError, UnicodeDecodeError):
+    if pairs:
+        ordered = sorted(pairs.items())
+        # Asked by the spelling `targets()` reported, not by the resolved path: a
+        # target has exactly the name its build system gave it, and asking for
+        # the absolute form fails on any generator that did not declare one.  The
+        # resolved path is for identity, not for asking.
+        spelled = [sp for _, sp in ordered]
+        commands = tc.commands_for(spelled)
+        inputs = tc.inputs_many(spelled)
+        for (abs_out, _), command, (explicit, order) in zip(ordered, commands,
+                                                            inputs):
+            if not command:
+                p = Path(abs_out)
+                try:
+                    rel = p.relative_to(tc.root).as_posix()
+                    text = p.read_text(encoding='utf-8')
+                except (ValueError, OSError, UnicodeDecodeError):
+                    continue
+                configure_sources.append({'path': rel, 'content': text})
                 continue
-            configure_sources.append({'path': rel, 'content': text})
-            continue
-        # The rule's inputs are what must re-run it, deduped because the two
-        # spellings of one edge give its inputs twice.
-        depends = sorted({tc.in_tree_space(tc.to_abs(t))
-                          for t in _expand_phony_deps([*explicit, *order])})
-        cmd_dir = _command_working_dir(command)
-        out.append({
-            'output': tc.in_tree_space(abs_out),
-            'command': (tc.in_tree_space_cmd(command, directory=cmd_dir)
-                        if cmd_dir is not None
-                        else tc.in_tree_space_cmd(command)),
-            'depends': depends,
-        })
+            # The rule's inputs are what must re-run it, deduped because the two
+            # spellings of one edge give its inputs twice.
+            depends = sorted({tc.in_tree_space(tc.to_abs(t))
+                              for t in _expand_phony_deps([*explicit, *order])})
+            cmd_dir = _command_working_dir(command)
+            out.append({
+                'output': tc.in_tree_space(abs_out),
+                'command': (tc.in_tree_space_cmd(command, directory=cmd_dir)
+                            if cmd_dir is not None
+                            else tc.in_tree_space_cmd(command)),
+                'depends': depends,
+            })
+
+    # Post-product staging edges reachable from `all` whose inputs include
+    # linked build products (e.g. copying built runtime libraries into a test
+    # directory after linking).
+    product_outputs = {
+        str(tc.to_abs(p))
+        for p, r in rule_of.items()
+        if any(k in r for k in (*_LINK_EXE, *_LINK_LIB))
+    }
+    if product_outputs:
+        in_default = tc.default_inputs()
+        post_pairs: dict[str, str] = {}
+        for path, rule in rule_of.items():
+            if rule != 'CUSTOM_COMMAND' or path not in in_default:
+                continue
+            if Path(path).suffix in gen_exts:
+                continue
+            post_pairs.setdefault(str(tc.to_abs(path)), path)
+        for abs_out, sp in sorted(post_pairs.items()):
+            try:
+                command = tc.run('-t', 'commands', '-s', sp).strip()
+            except ExtractionError:
+                continue
+            if not command:
+                continue
+            explicit, order = tc.inputs_many([sp])[0]
+            expanded = _expand_phony_deps([*explicit, *order])
+            if not any(str(tc.to_abs(d)) in product_outputs for d in expanded):
+                continue
+            if str(tc.build) != str(tc.root):
+                staged: set[str] = set()
+                try:
+                    tokens = shlex.split(command)
+                except ValueError:
+                    tokens = []
+                for tok in tokens:
+                    if not tok.startswith('/'):
+                        continue
+                    cand = Path(tok)
+                    if (tc._beneath(cand, tc.build) is not None
+                            and cand.suffix in _BUILD_ARTIFACT_EXTS
+                            and cand.is_file()):
+                        staged.add(str(tc.to_abs(cand)))
+                        staged.add(str(Path(os.path.normpath(cand))))
+                if staged:
+                    tc.produced = tc.produced | frozenset(staged)
+            depends = sorted({tc.in_tree_space(tc.to_abs(t))
+                              for t in expanded})
+            cmd_dir = _command_working_dir(command)
+            out.append({
+                'output': tc.in_tree_space(abs_out),
+                'command': (tc.in_tree_space_cmd(command, directory=cmd_dir)
+                            if cmd_dir is not None
+                            else tc.in_tree_space_cmd(command)),
+                'depends': depends,
+                'always': True,
+            })
     return out, configure_sources
 
 
@@ -2497,6 +2561,8 @@ def capture_support_files(tests: list[dict], build: Path | str,
             return
         if pre_test_files is not None and src.resolve() not in pre_test_files:
             return
+        if src.suffix in _BUILD_ARTIFACT_EXTS:
+            return
         copy_src = _match_corpus_copy(src)
         if copy_src is not None:
             seen[dest_rel] = {'path': dest_rel, 'copy_from': copy_src}
@@ -2637,7 +2703,10 @@ def capture_support_files(tests: list[dict], build: Path | str,
     # build's working directory IS the corpus, so sweeping it would embed
     # the corpus inside the protocol.
     if str(build) != str(tree):
-        from_corpus = _dirs_the_tests_fill_from_the_corpus(tests, tree)
+        from_corpus = (
+            set() if pre_test_files is not None
+            else _dirs_the_tests_fill_from_the_corpus(tests, tree)
+        )
         for d in _test_working_dirs(tests, tree):
             if corpus_abs is not None:
                 for entry in sorted(d.iterdir()):
