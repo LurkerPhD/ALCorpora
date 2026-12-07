@@ -456,6 +456,9 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
             continue
         out_path = (f'${{CMAKE_CURRENT_BINARY_DIR}}/{rel}' if '/' not in rel
                     else f'{tree_root}/{rel}')
+        if f.get('mkdir'):
+            lines.append(f'file(MAKE_DIRECTORY "{_cmake_string(out_path)}")')
+            continue
         symlink = f.get('symlink')
         if symlink is not None:
             target = _expand(str(symlink), tree, corpus)

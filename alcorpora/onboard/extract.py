@@ -2490,7 +2490,8 @@ def capture_support_files(tests: list[dict], build: Path | str,
                 return escape_roots(str(cand), [(corpus_abs, CORPUS)])
         return None
 
-    def _add(src: Path, dest_rel: str) -> None:
+    def _add(src: Path, dest_rel: str, *,
+             allow_binary_copy: bool = False) -> None:
         if dest_rel in seen or not src.is_file():
             return
         if pre_test_files is not None and src.resolve() not in pre_test_files:
@@ -2511,10 +2512,20 @@ def capture_support_files(tests: list[dict], build: Path | str,
         # cause.  A file the tests READ as DATA is readable without a decoder;
         # only text can be re-materialised as CMake source.
         if b'\x00' in raw:
+            if allow_binary_copy and src.suffix not in _BUILD_ARTIFACT_EXTS:
+                seen[dest_rel] = {
+                    'path': dest_rel,
+                    'copy_from': str(src.resolve()),
+                }
             return
         try:
             data = raw.decode('utf-8')
         except UnicodeDecodeError:
+            if allow_binary_copy and src.suffix not in _BUILD_ARTIFACT_EXTS:
+                seen[dest_rel] = {
+                    'path': dest_rel,
+                    'copy_from': str(src.resolve()),
+                }
             return
         if len(raw) > 262144:
             seen[dest_rel] = {'path': dest_rel, 'copy_from': str(src.resolve())}
@@ -2644,7 +2655,19 @@ def capture_support_files(tests: list[dict], build: Path | str,
                             })
             for src in _files_nothing_else_accounts_for(d, produced,
                                                         from_corpus):
-                _add(src, src.relative_to(tree).as_posix())
+                _add(src, src.relative_to(tree).as_posix(),
+                     allow_binary_copy=(pre_test_files is not None))
+            if pre_test_files is not None:
+                for entry in sorted(d.iterdir()):
+                    if (entry.is_dir() and not entry.is_symlink()
+                            and entry.name not in _BUILD_SUBTREES
+                            and entry.resolve() in pre_test_files
+                            and not _holds_build_bookkeeping(entry)
+                            and entry not in from_corpus):
+                        rel = entry.relative_to(tree).as_posix()
+                        if not any(k == rel or k.startswith(rel + '/')
+                                   for k in seen):
+                            seen[rel] = {'path': rel, 'mkdir': True}
             if corpus_abs is not None and _holds_build_bookkeeping(d):
                 for entry in sorted(d.iterdir()):
                     if entry.is_file() and entry.name not in _BUILD_BOOKKEEPING \
@@ -2661,6 +2684,10 @@ def capture_support_files(tests: list[dict], build: Path | str,
 #: and a Fortran include.  A file one of these names is a text artifact the
 #: build READ rather than made, which is the whole question.
 _INCLUDE_EXTS = frozenset({'.h', '.hpp', '.hh', '.inc', '.fh', '.H'})
+_BUILD_ARTIFACT_EXTS = frozenset({
+    '.gcda', '.gcno', '.o', '.obj', '.a', '.so', '.dylib', '.dll',
+    '.mod', '.smod',
+})
 
 #: What a build system writes into ITS OWN directories: the caches and
 #: manifests it regenerates, and the names of the subtrees it keeps them in.

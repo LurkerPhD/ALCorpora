@@ -310,7 +310,7 @@ def native(src: Path, args) -> tuple[bool, str, list]:
             for p in snap_root.rglob('*'):
                 if '.git' in p.parts:
                     continue
-                if p.is_file() or p.is_symlink():
+                if p.is_file() or p.is_symlink() or p.is_dir():
                     pre_test.add(p.resolve())
             _PRE_TEST_FILES[src.resolve()] = pre_test
         if not line:
