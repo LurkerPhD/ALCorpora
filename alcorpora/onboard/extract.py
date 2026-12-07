@@ -239,6 +239,10 @@ class Toolchain:
             lines = [c for c in self.run('-t', 'commands', t).splitlines()
                      if c.strip()]
             if not lines or Path(t).name not in lines[-1]:
+                single = self.run('-t', 'commands', '-s', t).strip()
+                if not single and self.to_abs(t).is_file():
+                    out[i] = ''
+                    return
                 raise ExtractionError(
                     f'ninja did not report a command producing {t}; the last '
                     f'line of its output does not name it, so the command '
@@ -1779,12 +1783,16 @@ def _install_rules(text: str) -> list[dict]:
 
 # ── the generated half ────────────────────────────────────────
 
-def _generated(tc: Toolchain) -> list[dict]:
+def _generated(tc: Toolchain) -> tuple[list[dict], list[dict]]:
     """Sources the build produces, with the command and inputs that make them.
 
     ``CUSTOM_COMMAND`` is the rule a build system gives a hand-written
     generator, and the outputs that are SOURCES are the ones a generated
     build must reproduce: it cannot compile a file that does not exist.
+
+    When a ``CUSTOM_COMMAND`` edge has NO build command (``ninja -t commands -s``
+    is empty — a configure-time generated source), it is captured as a
+    configure-time support file instead of a build-time generator.
 
     Deduped by ABSOLUTE path rather than by target name, and not just for
     tidiness: a generator names each output twice, once relative to the tree
@@ -1800,7 +1808,7 @@ def _generated(tc: Toolchain) -> list[dict]:
             continue
         pairs.setdefault(str(tc.to_abs(path)), path)
     if not pairs:
-        return []
+        return [], []
     ordered = sorted(pairs.items())
     # Asked by the spelling `targets()` reported, not by the resolved path: a
     # target has exactly the name its build system gave it, and asking for
@@ -1811,8 +1819,18 @@ def _generated(tc: Toolchain) -> list[dict]:
     inputs = tc.inputs_many(spelled)
 
     out: list[dict] = []
+    configure_sources: list[dict] = []
     for (abs_out, _), command, (explicit, order) in zip(ordered, commands,
                                                         inputs):
+        if not command:
+            p = Path(abs_out)
+            try:
+                rel = p.relative_to(tc.root).as_posix()
+                text = p.read_text(encoding='utf-8')
+            except (ValueError, OSError, UnicodeDecodeError):
+                continue
+            configure_sources.append({'path': rel, 'content': text})
+            continue
         # The rule's inputs are what must re-run it, deduped because the two
         # spellings of one edge give its inputs twice.
         depends = sorted({tc.in_tree_space(tc.to_abs(t))
@@ -1822,7 +1840,7 @@ def _generated(tc: Toolchain) -> list[dict]:
             'command': tc.in_tree_space_cmd(command),
             'depends': depends,
         })
-    return out
+    return out, configure_sources
 
 
 # ── the whole thing ───────────────────────────────────────────
@@ -2527,12 +2545,16 @@ def capture_support_files(tests: list[dict], build: Path | str,
         cand = Path(expand_tree(str(d), tree))
         if not str(cand).startswith(str(tree) + os.sep) or not cand.is_dir():
             continue
-        for src in sorted(cand.iterdir()):
-            if src.suffix not in _INCLUDE_EXTS or str(src) in produced:
-                continue
-            if not src.is_file():
-                continue
-            _add(src, src.relative_to(tree).as_posix())
+        for walk_root, dirs, names in os.walk(cand):
+            w = Path(walk_root)
+            dirs[:] = [n for n in sorted(dirs) if n not in _BUILD_SUBTREES]
+            for n in sorted(names):
+                src = w / n
+                if src.suffix not in _INCLUDE_EXTS or str(src) in produced:
+                    continue
+                if not src.is_file():
+                    continue
+                _add(src, src.relative_to(tree).as_posix())
     # The same question for the TESTS, asked of the one directory a test
     # registration states it works in.  Everything a test reads by a RELATIVE
     # path resolves against its working directory — a project's test data
@@ -2966,7 +2988,7 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     # the build system bothered to declare it as an output.
     produced |= _scratch_paths(tc)
     tc.produced = frozenset(produced)
-    generated = _generated(tc)
+    generated, configure_sources = _generated(tc)
     entries, by_object, obj_entry = _units(tc)
     proto = Protocol(
         compilation=entries,
@@ -3000,6 +3022,11 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     proto.support_files = capture_support_files(
         proto.tests, build, root, include_dirs=include_dirs,
         produced=sorted(tc.produced), corpus_root=tc.corpus_root)
+    existing_support = {s['path'] for s in proto.support_files}
+    for cs in configure_sources:
+        if cs['path'] not in existing_support:
+            proto.support_files.append(cs)
+            existing_support.add(cs['path'])
     # The install edges the build tree declares, which nothing else records:
     # a build puts a file where a later step looks for it either by LINKING
     # it (a product) or by INSTALLING it, and only the first is in the edge
