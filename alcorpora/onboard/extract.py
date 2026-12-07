@@ -106,8 +106,9 @@ _WL_PATH_ELEMENTS = frozenset({'-rpath', '-rpath-link'})
 
 _MODULE_PROVIDES = re.compile(
     r'^\s*module\s+(?!procedure\b)([A-Za-z_]\w*)', re.I | re.M)
-_MODULE_USES = re.compile(r'^\s*use\s+(?:,\s*\w+\s*::\s*)?([A-Za-z_]\w*)',
-                          re.I | re.M)
+_MODULE_USES = re.compile(
+    r'^\s*use(?:\s+|\s*,\s*non_intrinsic\s*::\s*)([A-Za-z_]\w*)',
+    re.I | re.M)
 #: The ANCESTOR a submodule extends: the LAST name in `submodule (a[:b:c])`.
 #: That name is what the unit needs before it can be compiled — the ancestor's
 #: `.smod` — so it is a dependency of the same kind `use` states, told a
@@ -2317,6 +2318,7 @@ def capture_support_files(tests: list[dict], build: Path | str,
                           tree_root: Path | str, *,
                           include_dirs: 'list[str] | tuple[str, ...]' = (),
                           produced: 'list[str] | tuple[str, ...]' = (),
+                          corpus_root: Path | str | None = None,
                           ) -> list[dict]:
     """Files the registered tests READ that neither compile nor generate.
 
@@ -2479,7 +2481,20 @@ def capture_support_files(tests: list[dict], build: Path | str,
     # the corpus inside the protocol.
     if str(build) != str(tree):
         from_corpus = _dirs_the_tests_fill_from_the_corpus(tests, tree)
+        corpus_abs = Path(corpus_root).resolve() if corpus_root else None
         for d in _test_working_dirs(tests, tree):
+            if corpus_abs is not None:
+                for entry in sorted(d.iterdir()):
+                    if entry.is_symlink():
+                        target = entry.resolve()
+                        if target == corpus_abs or str(target).startswith(
+                                str(corpus_abs) + os.sep):
+                            rel = entry.relative_to(tree).as_posix()
+                            seen.setdefault(rel, {
+                                'path': rel,
+                                'symlink': escape_roots(
+                                    str(target), [(corpus_abs, CORPUS)]),
+                            })
             for src in _files_nothing_else_accounts_for(d, produced,
                                                         from_corpus):
                 _add(src, src.relative_to(tree).as_posix())
@@ -2891,7 +2906,7 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
                     include_dirs.append(operand)
     proto.support_files = capture_support_files(
         proto.tests, build, root, include_dirs=include_dirs,
-        produced=sorted(tc.produced))
+        produced=sorted(tc.produced), corpus_root=tc.corpus_root)
     # The install edges the build tree declares, which nothing else records:
     # a build puts a file where a later step looks for it either by LINKING
     # it (a product) or by INSTALLING it, and only the first is in the edge

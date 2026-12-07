@@ -52,3 +52,12 @@ def test_use_edges_are_unchanged(tmp_path: Path):
         tmp_path,
         'submodule (ancestor) part\n  use helper\n  use, intrinsic :: iso_c_binding\nend\n')
     assert set(uses) == {'ancestor', 'helper'}, uses
+
+
+def test_non_intrinsic_use_edges_are_recorded(tmp_path: Path):
+    """`use, non_intrinsic :: mod` names a project module dependency."""
+    _provides, uses = _edges(
+        tmp_path,
+        'module consumer\n  use, non_intrinsic :: consts_mod, only : RP\n'
+        '  use, intrinsic :: iso_c_binding\nend\n')
+    assert uses == ('consts_mod',), uses

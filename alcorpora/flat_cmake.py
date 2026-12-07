@@ -408,8 +408,22 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     tree_root = str(tree).replace('\\', '/').rstrip('/')
     for f in support:
         rel = str(f.get('path') or '').replace('\\', '/')
+        if not rel:
+            continue
+        out_path = (f'${{CMAKE_CURRENT_BINARY_DIR}}/{rel}' if '/' not in rel
+                    else f'{tree_root}/{rel}')
+        symlink = f.get('symlink')
+        if symlink is not None:
+            target = _expand(str(symlink), tree, corpus)
+            parent = out_path.rsplit('/', 1)[0] if '/' in out_path else ''
+            if parent:
+                lines.append(f'file(MAKE_DIRECTORY "{_cmake_string(parent)}")')
+            lines.append(
+                f'file(CREATE_LINK "{_cmake_string(target)}" '
+                f'"{_cmake_string(out_path)}" SYMBOLIC)')
+            continue
         content = f.get('content')
-        if not rel or content is None:
+        if content is None:
             continue
         # Written where the test that reads it will look, which the path
         # itself says — the same rule the capture stored it by:
@@ -422,8 +436,6 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         # A blanket ``${CMAKE_CURRENT_BINARY_DIR}`` was wrong for the second
         # kind, and the failure is a test that cannot find a file the
         # recording already says where to put.
-        out_path = (f'${{CMAKE_CURRENT_BINARY_DIR}}/{rel}' if '/' not in rel
-                    else f'{tree_root}/{rel}')
         # A CMake BRACKET argument, because the content is source code: quotes,
         # semicolons and backslashes all survive it with no escaping at all.
         # The delimiter carries as many `=` as it takes for its own closing
