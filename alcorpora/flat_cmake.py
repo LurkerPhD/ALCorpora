@@ -236,6 +236,35 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         for mod in e.provides:
             provider.setdefault(mod.casefold(), e.stem)
     by_stem, by_object = _entries_index(selection.entries, tree, corpus)
+    # A generated header produced by a build-time tool must not become a
+    # dependency of the units that build that tool, or Ninja rejects the cycle.
+    header_ancestors: dict[str, set[str]] = {}
+    if generated_headers:
+        dep_graph: dict[str, set[str]] = {}
+        for out_g, _cmd_g, deps_g in generated:
+            dep_graph.setdefault(out_g, set()).update(deps_g)
+        for prod in protocol.products:
+            p_deps = dep_graph.setdefault(_expand(prod.output, tree, corpus), set())
+            for o in _member_entries(prod, by_stem, by_object, tree, corpus):
+                p_deps.add(_unit_output(o, tree, corpus))
+            for lib in prod.libs:
+                p_deps.add(_expand(lib, tree, corpus))
+        for e in selection.entries:
+            u_deps = dep_graph.setdefault(_unit_output(e, tree, corpus), set())
+            for mod in e.uses:
+                owner = provider.get(mod.casefold())
+                if owner is not None and owner != e.stem and owner in by_stem:
+                    for o in by_stem[owner]:
+                        u_deps.add(_unit_output(o, tree, corpus))
+        for h in generated_headers:
+            seen: set[str] = set()
+            stack = list(dep_graph.get(h, ()))
+            while stack:
+                cur = stack.pop()
+                if cur not in seen:
+                    seen.add(cur)
+                    stack.extend(dep_graph.get(cur, ()))
+            header_ancestors[h] = seen
     #: Every directory a replayed command RUNS in.  CMake turns a custom
     #: command's WORKING_DIRECTORY into a `cd` evaluated BEFORE the command's
     #: own `make_directory` can run, so an absent working directory fails the
@@ -261,6 +290,8 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         # the compile command names an intermediate nothing created, and
         # replaying it against the SOURCE would drop the defines that live on
         # the preprocess edge alone.
+        unit_headers = [h for h in generated_headers
+                        if out not in header_ancestors[h]]
         if e.preprocess:
             pp = _output_operand(e.preprocess, cwd, tree, corpus) or out
             lines.append(f'add_custom_command(OUTPUT "{_cmake_string(pp)}"')
@@ -270,13 +301,13 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
                          f'"{_cmake_string(str(Path(pp).parent))}"')
             lines.append(_command_line(
                 _expand(_replay_step(e.preprocess, tree, corpus), tree, corpus)))
-            pp_deps = [_expand(e.file, tree, corpus), *generated_headers]
+            pp_deps = [_expand(e.file, tree, corpus), *unit_headers]
             for dep in dict.fromkeys(pp_deps):
                 lines.append(f'  DEPENDS "{_cmake_string(dep)}"')
             lines.append('  VERBATIM)')
             deps = [pp] + deps
-        elif generated_headers:
-            deps = deps + generated_headers
+        elif unit_headers:
+            deps = deps + unit_headers
         lines.append(f'add_custom_command(OUTPUT "{_cmake_string(out)}"')
         lines.append('  WORKING_DIRECTORY '
                      f'"{_cmake_string(cwd)}"')
