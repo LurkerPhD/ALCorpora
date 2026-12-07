@@ -1783,6 +1783,17 @@ def _install_rules(text: str) -> list[dict]:
 
 # ── the generated half ────────────────────────────────────────
 
+def _command_working_dir(command: str) -> Path | None:
+    """Return the target directory of a leading ``cd <dir> && ...`` shell step."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    if len(argv) >= 3 and argv[0] == 'cd' and argv[2] == '&&':
+        return Path(argv[1])
+    return None
+
+
 def _generated(tc: Toolchain) -> tuple[list[dict], list[dict]]:
     """Sources the build produces, with the command and inputs that make them.
 
@@ -1853,9 +1864,12 @@ def _generated(tc: Toolchain) -> tuple[list[dict], list[dict]]:
         # spellings of one edge give its inputs twice.
         depends = sorted({tc.in_tree_space(tc.to_abs(t))
                           for t in _expand_phony_deps([*explicit, *order])})
+        cmd_dir = _command_working_dir(command)
         out.append({
             'output': tc.in_tree_space(abs_out),
-            'command': tc.in_tree_space_cmd(command),
+            'command': (tc.in_tree_space_cmd(command, directory=cmd_dir)
+                        if cmd_dir is not None
+                        else tc.in_tree_space_cmd(command)),
             'depends': depends,
         })
     return out, configure_sources
