@@ -83,13 +83,13 @@ def _make_agent(args):
     There is no switch to close the seams: an unreachable agent IS the closed
     state (`AgentUnavailable` makes the seam give up, and the step fails
     exactly as it would with no agent at all).  That keeps one path instead of
-    two, and it keeps a missing `claude` from ever reading as a verdict about
+    two, and it keeps a missing `agy` from ever reading as a verdict about
     a project — it reads as `AGENT_ERROR`, which is what it is.
     """
     from alcorpora.agent import Agent
     cmd = (args.agent_cmd
            or os.environ.get('ALCORPORA_AGENT_CMD')
-           or 'claude')
+           or 'agy')
     return Agent(cmd=cmd, max_calls=args.max_agent_calls)
 
 
@@ -713,7 +713,7 @@ def main(argv=None, namespace: dict | None = None) -> int:
                         'against the project source.')
     p.add_argument('--agent-cmd', default=None,
                    help='how to invoke an agent at a seam (default: $'
-                        'ALCORPORA_AGENT_CMD, else `claude`). Seams are '
+                        'ALCORPORA_AGENT_CMD, else `agy`). Seams are '
                         'where judgement is needed and a value cannot be read '
                         'out of the project.')
     p.add_argument('--max-agent-calls', type=int, default=6,

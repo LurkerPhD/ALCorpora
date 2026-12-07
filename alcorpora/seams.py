@@ -158,12 +158,22 @@ def parse(text: str) -> Response:
         except SeamError:
             raise SeamError(f'the answer is not JSON: {exc}') from exc
 
-    if isinstance(obj, dict) and 'result' in obj and 'kind' not in obj:
-        if obj.get('is_error'):
-            raise SeamError(f'the agent reported an error: {obj.get("result")!r}')
-        obj = obj['result']
-        if isinstance(obj, str):
-            obj = _first_object(obj)
+    if isinstance(obj, dict) and 'kind' not in obj:
+        if 'result' in obj:
+            if obj.get('is_error'):
+                raise SeamError(
+                    f'the agent reported an error: {obj.get("result")!r}')
+            obj = obj['result']
+            if isinstance(obj, str):
+                obj = _first_object(obj)
+        elif 'response' in obj and 'status' in obj:
+            if str(obj.get('status') or '').upper() != 'SUCCESS':
+                raise SeamError(
+                    f'the agent reported an error: '
+                    f'{obj.get("error") or obj.get("response")!r}')
+            obj = obj['response']
+            if isinstance(obj, str):
+                obj = _first_object(obj)
     if not isinstance(obj, dict):
         raise SeamError(f'the answer is a {type(obj).__name__}, not an object')
 

@@ -210,3 +210,18 @@ def test_prose_still_does_not_excuse_a_missing_kind():
 def test_text_with_no_object_at_all_is_still_refused():
     with pytest.raises(seams.SeamError, match='not JSON'):
         seams.parse('the project uses GNU make and has four executables')
+
+
+def test_agy_envelope_is_unwrapped():
+    inner = _answer(kind='declaration', value={'comparison': {}})
+    resp = seams.parse(json.dumps({'status': 'SUCCESS', 'response': inner}))
+    assert resp.kind == 'declaration'
+    fenced = f'Here:\n```json\n{inner}\n```'
+    resp2 = seams.parse(json.dumps({'status': 'SUCCESS', 'response': fenced}))
+    assert resp2.kind == 'declaration'
+
+
+def test_agy_error_envelope_is_refused():
+    wrapped = json.dumps({'status': 'ERROR', 'response': '', 'error': 'boom'})
+    with pytest.raises(seams.SeamError, match='reported an error'):
+        seams.parse(wrapped)

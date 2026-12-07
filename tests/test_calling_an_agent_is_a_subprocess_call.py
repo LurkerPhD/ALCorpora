@@ -150,3 +150,26 @@ def test_the_prompt_goes_on_stdin_not_argv(tmp_path: Path):
     prompt = 'x' * 200000
     a.ask('A', prompt, tmp_path)
     assert seen.read_text() == prompt
+
+
+def test_default_agent_is_agy_and_uses_stdin_json_flags(tmp_path: Path):
+    assert agent_mod.Agent().cmd == 'agy'
+    seen_argv = tmp_path / 'argv.json'
+    seen_stdin = tmp_path / 'stdin.txt'
+    fake_agy = tmp_path / 'agy'
+    fake_agy.write_text(
+        f'#!{sys.executable}\n'
+        'import json, pathlib, sys\n'
+        f'pathlib.Path({str(seen_argv)!r}).write_text(json.dumps(sys.argv[1:]))\n'
+        f'pathlib.Path({str(seen_stdin)!r}).write_text(sys.stdin.read())\n'
+        'print(json.dumps({"status": "SUCCESS", '
+        '"response": json.dumps({"kind": "facts", "value": {"preparation": {}}})}))\n',
+        encoding='utf-8',
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+    resp = agent_mod.Agent(cmd=str(fake_agy)).ask('B', 'hello agy', tmp_path)
+    assert resp.kind == 'facts'
+    argv = json.loads(seen_argv.read_text())
+    assert '--output-format' in argv and 'json' in argv
+    assert '--input-format' in argv and 'text' in argv
+    assert seen_stdin.read_text() == 'hello agy'

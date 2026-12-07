@@ -11,7 +11,7 @@ Two kinds of failure, kept apart on purpose:
   `AgentUnavailable`. It says nothing about the project, so the flow exits
   with its own status and a reader knows to look at the infrastructure.
   Measured reasoning: an operator who sees "the project was refused" when the
-  truth is "`claude` is not on PATH" will research the wrong thing.
+  truth is "`agy` is not on PATH" will research the wrong thing.
 
 * **The agent answered, and the answer is unusable** — bad JSON, a missing
   `kind`, an incomplete payload — is a seam failure. It is retried within the
@@ -56,7 +56,7 @@ class SeamFailed(RuntimeError):
 class Agent:
     """One configured way to ask.  *cmd* is overridable so tests need no LLM."""
 
-    cmd: str = 'claude'
+    cmd: str = 'agy'
     timeout_s: int = 900
     log_dir: Path | None = None
     max_calls: int = 6
@@ -86,7 +86,15 @@ class Agent:
                 f'the agent budget is spent ({self.max_calls} calls): the '
                 f'flow will not keep asking')
 
-        argv = shlex.split(self.cmd) + ['-p', '--output-format', 'json']
+        base = shlex.split(self.cmd)
+        if Path(base[0]).name == 'agy':
+            argv = base + [
+                '--dangerously-skip-permissions',
+                '--output-format', 'json',
+                '--input-format', 'text',
+            ]
+        else:
+            argv = base + ['-p', '--output-format', 'json']
         self.calls += 1
         try:
             # The prompt goes on STDIN, never in argv: a fallback hands over
