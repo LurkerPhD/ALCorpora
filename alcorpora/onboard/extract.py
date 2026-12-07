@@ -2314,6 +2314,41 @@ def capture_tests(tc: Toolchain) -> list[dict]:
 
 
 
+def _corpus_size_index(corpus_abs: Path,
+                       exclude: 'tuple[Path, ...]' = (),
+                       ) -> dict[int, list[Path]]:
+    """Map file byte size to paths under *corpus_abs* for lazy SHA-256 matching."""
+    excluded = {p.resolve() for p in exclude}
+    by_size: dict[int, list[Path]] = {}
+    for root, dirs, names in os.walk(corpus_abs):
+        where = Path(root).resolve()
+        if where in excluded:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs
+                   if d != '.git' and (where / d).resolve() not in excluded]
+        for n in names:
+            p = where / n
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                continue
+            by_size.setdefault(sz, []).append(p)
+    return by_size
+
+
+def _sha256_file(path: Path) -> str | None:
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with path.open('rb') as fh:
+            for chunk in iter(lambda: fh.read(65536), b''):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
 def capture_support_files(tests: list[dict], build: Path | str,
                           tree_root: Path | str, *,
                           include_dirs: 'list[str] | tuple[str, ...]' = (),
@@ -2369,9 +2404,47 @@ def capture_support_files(tests: list[dict], build: Path | str,
     tree = Path(tree_root).resolve() if tree_root else build
     seen: dict[str, dict] = {}
     produced = {str(p) for p in (produced or ())}
+    corpus_abs = Path(corpus_root).resolve() if corpus_root else None
+    size_index: dict[int, list[Path]] | None = None
+    corpus_hashes: dict[Path, str] = {}
+
+    def _match_corpus_copy(src: Path) -> str | None:
+        nonlocal size_index
+        if corpus_abs is None or not src.is_file():
+            return None
+        try:
+            sz = src.stat().st_size
+        except OSError:
+            return None
+        if size_index is None:
+            exclude = (
+                build,
+                corpus_abs / '.work',
+                corpus_abs / 'benchmark_results',
+                corpus_abs / 'origin_release',
+            )
+            size_index = _corpus_size_index(corpus_abs, exclude=exclude)
+        cands = size_index.get(sz)
+        if not cands:
+            return None
+        digest = _sha256_file(src)
+        if digest is None:
+            return None
+        for cand in cands:
+            ch = corpus_hashes.get(cand)
+            if ch is None:
+                ch = _sha256_file(cand) or ''
+                corpus_hashes[cand] = ch
+            if ch == digest:
+                return escape_roots(str(cand), [(corpus_abs, CORPUS)])
+        return None
 
     def _add(src: Path, dest_rel: str) -> None:
         if dest_rel in seen or not src.is_file():
+            return
+        copy_src = _match_corpus_copy(src)
+        if copy_src is not None:
+            seen[dest_rel] = {'path': dest_rel, 'copy_from': copy_src}
             return
         try:
             raw = src.read_bytes()
@@ -2415,6 +2488,18 @@ def capture_support_files(tests: list[dict], build: Path | str,
                 # A bare relative name: the command runs in its working
                 # directory, so the file sits in the tree root.
                 _add(build / value, value)
+            elif not value.startswith('-') and not Path(value).is_absolute():
+                where = t.get('working_directory') or ''
+                if where.startswith(TREE):
+                    wd = Path(expand_tree(where, tree))
+                    cand = (wd / value).resolve()
+                    try:
+                        rel = cand.relative_to(tree).as_posix()
+                    except ValueError:
+                        rel = ''
+                    if rel and cand.is_file() and str(cand) not in produced \
+                            and not (cand.suffix == '' and os.access(cand, os.X_OK)):
+                        _add(cand, rel)
     # The same question for the BUILD, asked of the COMPILER's own answer:
     # the dependency file a scan wrote lists exactly the files the unit READ,
     # so a file in it that the build does not produce is a configure-time
@@ -2481,7 +2566,6 @@ def capture_support_files(tests: list[dict], build: Path | str,
     # the corpus inside the protocol.
     if str(build) != str(tree):
         from_corpus = _dirs_the_tests_fill_from_the_corpus(tests, tree)
-        corpus_abs = Path(corpus_root).resolve() if corpus_root else None
         for d in _test_working_dirs(tests, tree):
             if corpus_abs is not None:
                 for entry in sorted(d.iterdir()):
@@ -2498,6 +2582,15 @@ def capture_support_files(tests: list[dict], build: Path | str,
             for src in _files_nothing_else_accounts_for(d, produced,
                                                         from_corpus):
                 _add(src, src.relative_to(tree).as_posix())
+            if corpus_abs is not None and _holds_build_bookkeeping(d):
+                for entry in sorted(d.iterdir()):
+                    if entry.is_file() and entry.name not in _BUILD_BOOKKEEPING \
+                            and str(entry) not in produced:
+                        rel = entry.relative_to(tree).as_posix()
+                        if rel not in seen:
+                            copy_src = _match_corpus_copy(entry)
+                            if copy_src is not None:
+                                seen[rel] = {'path': rel, 'copy_from': copy_src}
     return [seen[k] for k in sorted(seen)]
 
 

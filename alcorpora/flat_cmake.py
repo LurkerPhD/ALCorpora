@@ -422,6 +422,16 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
                 f'file(CREATE_LINK "{_cmake_string(target)}" '
                 f'"{_cmake_string(out_path)}" SYMBOLIC)')
             continue
+        copy_from = f.get('copy_from')
+        if copy_from is not None:
+            target = _expand(str(copy_from), tree, corpus)
+            parent = out_path.rsplit('/', 1)[0] if '/' in out_path else ''
+            if parent:
+                lines.append(f'file(MAKE_DIRECTORY "{_cmake_string(parent)}")')
+            lines.append(
+                f'configure_file("{_cmake_string(target)}" '
+                f'"{_cmake_string(out_path)}" COPYONLY)')
+            continue
         content = f.get('content')
         if content is None:
             continue
