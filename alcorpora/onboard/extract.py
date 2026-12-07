@@ -2405,6 +2405,7 @@ def capture_support_files(tests: list[dict], build: Path | str,
                           produced: 'list[str] | tuple[str, ...]' = (),
                           corpus_root: Path | str | None = None,
                           pre_test_files: 'set[Path] | None' = None,
+                          product_dirs: 'list[Path] | tuple[Path, ...] | None' = None,
                           ) -> list[dict]:
     """Files the registered tests READ that neither compile nor generate.
 
@@ -2696,6 +2697,25 @@ def capture_support_files(tests: list[dict], build: Path | str,
                         'symlink': escape_roots(
                             str(target), [(corpus_abs, CORPUS)]),
                     })
+    if (pre_test_files is not None and corpus_abs is not None
+            and str(build) != str(tree)):
+        for pd in (product_dirs or ()):
+            pd_res = Path(pd).resolve()
+            if (pd_res != build
+                    and not str(pd_res).startswith(str(build) + os.sep)):
+                continue
+            if not pd_res.is_dir():
+                continue
+            for entry in sorted(pd_res.iterdir()):
+                if (entry.is_file() and not entry.is_symlink()
+                        and entry.name not in _BUILD_BOOKKEEPING
+                        and str(entry) not in produced
+                        and entry.resolve() in pre_test_files):
+                    rel = entry.relative_to(tree).as_posix()
+                    if rel not in seen:
+                        copy_src = _match_corpus_copy(entry)
+                        if copy_src is not None:
+                            seen[rel] = {'path': rel, 'copy_from': copy_src}
     return [seen[k] for k in sorted(seen)]
 
 
@@ -3113,10 +3133,14 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
             for _flag, operand in _dir_operands(e.command_line()):
                 if operand not in include_dirs:
                     include_dirs.append(operand)
+    product_dirs = sorted({
+        Path(expand_tree(p.output, root)).parent
+        for p in proto.products if str(p.output).startswith(TREE)
+    })
     proto.support_files = capture_support_files(
         proto.tests, build, root, include_dirs=include_dirs,
         produced=sorted(tc.produced), corpus_root=tc.corpus_root,
-        pre_test_files=pre_test_files)
+        pre_test_files=pre_test_files, product_dirs=product_dirs)
     existing_support = {s['path'] for s in proto.support_files}
     for cs in configure_sources:
         if cs['path'] not in existing_support:

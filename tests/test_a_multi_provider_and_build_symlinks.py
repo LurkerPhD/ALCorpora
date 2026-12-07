@@ -148,3 +148,27 @@ def test_self_provided_module_does_not_depend_on_other_provider(tmp_path: Path):
     block_b = cmake.split(f'OUTPUT "{tree}/build/b_driver.o"')[1].split('VERBATIM)')[0]
     assert 'b_driver.o' not in block_a
     assert 'a_driver.o' not in block_b
+
+
+def test_product_dir_corpus_copy_is_captured(tmp_path: Path):
+    corpus = tmp_path / 'corpus'
+    src_def = corpus / 'src' / 'elements.def'
+    src_def.parent.mkdir(parents=True)
+    src_def.write_text('elem 1\n', encoding='utf-8')
+
+    tree = tmp_path / 'tree'
+    build = tree / 'build'
+    prod_dir = build / 'fem' / 'src'
+    prod_dir.mkdir(parents=True)
+    copied_def = prod_dir / 'elements.def'
+    copied_def.write_text('elem 1\n', encoding='utf-8')
+
+    got = capture_support_files(
+        [], build, tree, corpus_root=corpus,
+        pre_test_files={copied_def.resolve()},
+        product_dirs=[prod_dir],
+    )
+    assert got == [{
+        'path': 'build/fem/src/elements.def',
+        'copy_from': '${CORPUS}/src/elements.def',
+    }]
