@@ -394,6 +394,17 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         # (`_has_fortran`).  The LINK consults this to decide whether the
         # recorded Fortran runtime is still needed.
         member_langs: list[str] = [o.language or 'fortran' for o in members]
+        # The link must use the C++ driver if ANY object it pulls in is C++ —
+        # including the members of a linked LIBRARY product, whose objects a
+        # static archive hands to the executable that links it.  Measured on
+        # 025-fftpack: `test_fftpack_original`'s own unit stayed Fortran while
+        # the archive it links (`libfortran_fftpack.a`) had been converted, so
+        # the executable was linked by `gfortran` and died on `undefined
+        # reference to operator new`.  Extending the language set here is what
+        # lets `_product_command` see those members, exactly as it sees the
+        # product's own.
+        member_langs += _library_member_langs(
+            prod, by_output, by_stem, by_object, tree, corpus)
         deps: list[str] = list(unit_objs)
         for lib in prod.libs:
             ref = _expand(lib, tree, corpus)
@@ -859,6 +870,45 @@ def _member_entries(prod, by_stem: dict[str, list[CompileEntry]],
             return [e2 for stem in prod.stems for e2 in by_stem.get(stem, ())]
         members.append(e)
     return members
+
+
+def _library_member_langs(prod, by_output: dict, by_stem: dict, by_object: dict,
+                          tree: str, corpus: str | None = None) -> list[str]:
+    """Languages of every object *prod* pulls in through a linked LIBRARY product.
+
+    An executable (or shared library) that links a STATIC archive inherits
+    that archive's objects at link time — they are copied into the product's
+    link even though they are not its ``@objects``.  When the archive was
+    converted, those objects are C++ and the product must be linked by the
+    C++ driver; the product's OWN members staying Fortran is not enough to
+    keep it on the recorded Fortran driver.  Walk each linked product's
+    members transitively (a library may link another library) and return
+    their declared languages.  Boundaries are shared libraries (their own
+    runtime is resolved inside the ``.so``) and any cycle.
+    """
+    langs: list[str] = []
+    seen: set[str] = set()
+
+    def _walk(p) -> None:
+        out_key = _expand(p.output, tree, corpus)
+        if out_key in seen:
+            return
+        seen.add(out_key)
+        for e in _member_entries(p, by_stem, by_object, tree, corpus):
+            langs.append(e.language or 'fortran')
+        if p.kind == 'exe' or p.shared:
+            return
+        for lib in p.libs:
+            nxt = by_output.get(_expand(lib, tree, corpus))
+            if nxt is not None:
+                _walk(nxt)
+
+    for lib in prod.libs:
+        ref = _expand(lib, tree, corpus)
+        target = by_output.get(ref)
+        if target is not None:
+            _walk(target)
+    return langs
 
 
 def _expand(text: str, tree: str, corpus: str | None = None) -> str:

@@ -136,3 +136,44 @@ def test_an_archive_is_not_relinked_by_a_driver(tmp_path: Path):
             assert '-lgfortran' not in argv, argv
             return
     raise AssertionError(f'no archive COMMAND line in:\n{text}')
+
+
+def test_an_exe_takes_the_cxx_driver_when_its_linked_archive_is_converted(
+        tmp_path: Path):
+    """An executable whose OWN unit stayed Fortran, but which links a CONVERTED
+    static archive, must still be linked by the C++ driver.
+
+    The archive's objects are copied into the executable's link even though
+    they are not the executable's ``@objects``.  Measured on 025-fftpack:
+    ``test_fftpack_original`` (its own unit still Fortran) links
+    ``libfortran_fftpack.a``, which had been converted, so the recorded
+    ``gfortran`` link died on ``undefined reference to operator new``.  The
+    archive itself is ``ar``-built (no driver); only the exe changes.
+    """
+    lib_unit = _cpp('kernel')
+    exe_unit = _fortran('driver')
+    lib = Product(output=f'{TREE}/build/lib/libx.a', kind='archive',
+                  stems=('kernel',),
+                  command=f'ar qc {TREE}/build/lib/libx.a @{{objects}}',
+                  directory=_CWD)
+    exe = Product(output=f'{TREE}/build/bin/app', kind='exe', stems=('driver',),
+                  libs=(f'{TREE}/build/lib/libx.a',),
+                  command=(f'/usr/bin/x86_64-linux-gnu-gfortran-13 -O2 '
+                           f'@{{objects}} -o {TREE}/build/bin/app '
+                           f'{TREE}/build/lib/libx.a'),
+                  directory=_CWD)
+    proto = Protocol(compilation=[lib_unit, exe_unit], products=[lib, exe],
+                     comment='transitive-link fixture')
+    tree = tmp_path / 'tree'
+    tree.mkdir()
+    flat_cmake(proto, tree=tree, cxx_driver='g++')
+    text = (tree / 'CMakeLists.txt').read_text()
+    for line in text.splitlines():
+        if 'COMMAND' in line and 'bin/app' in line:
+            argv = shlex.split(line.strip().removeprefix('COMMAND '))
+            assert argv[0] == 'g++', argv
+            assert '-lgfortran' in argv, argv
+            assert 'driver.f.o' in argv, argv
+            return
+    raise AssertionError(f'no exe COMMAND line in:\n{text}')
+
