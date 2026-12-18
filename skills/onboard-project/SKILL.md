@@ -9,10 +9,12 @@ user-invocable: true
 
 Read a project's build as **data**, and prove the data by rebuilding from it.
 
-You are producing one artifact: a **private protocol**. Everything downstream
-reads that file and nothing else about the project — so the whole cost of
-adding a project is producing this one file correctly, and the whole cost of
-getting it wrong is paid later by every build that follows.
+You are producing TWO sibling artifacts: a **private protocol**
+(`protocol*.json`, how the project builds) and a **verification plan**
+(`verification_plan.json`, how a run of it is verified). Everything downstream
+reads those files and nothing else about the project — so the whole cost of
+adding a project is producing these two artifacts accurately, and the whole cost
+of getting either wrong is paid later by every build or verdict that follows.
 
 ## What you are actually doing
 
@@ -280,7 +282,7 @@ project's own reference output is legitimate, and belongs in the project's
 `declaration`, never in `golden` — which is why `golden.root` is restricted to
 a run output root and anything else is refused when the plan is READ.
 
-### V4. Run §B on the project AND on the replay
+### V3. Run §B on the project AND on the replay
 
 Two runs decide the plan, and BOTH must reach the same verdict:
 
@@ -292,7 +294,7 @@ python3 bench.py admit  <benchmark dir> --…   # §B on the project AND the rep
 A pass on the project alone is not the proof: the plan must also be green on the
 build the PROTOCOL produces, or the two artifacts disagree.
 
-### V5. If a golden comparison differs, stabilize it by MEASUREMENT
+### V4. If a golden comparison differs, stabilize it by MEASUREMENT
 
 **This applies only when the check COMPARES two texts against a golden** —
 the plan's `text_lockstep` and `field_assertion`.  A `self_report` reads

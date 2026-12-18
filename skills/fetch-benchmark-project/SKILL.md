@@ -58,11 +58,16 @@ You run this to completion yourself. **Do not stop between iterations to ask
 the user**: a project that fails at a step is the next thing to work, and the
 loop is what "the skill handles it" means.
 
+Run from the `ALCorpora/` repository root:
+
 ```bash
-# the answer names the step that failed; give the project its own commands
+# The answer names the step that failed; give the project its own commands:
+# - --configure "": nothing to configure
+# - --build "...": its OWN build
+# - --test "...": a script that runs it and checks its own banner
 python3 bench.py fetch <url-or-path> --name X \
-    --configure "" \                                  # nothing to configure
-    --build "make -C source/mis && make -C source/mds" \  # its OWN build
+    --configure "" \
+    --build "make -C source/mis && make -C source/mds" \
     --test "<a script that runs it and checks its own banner>" \
     --tree-subdir source
 ```
