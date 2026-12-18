@@ -1105,6 +1105,36 @@ def run(plan, env: Env, only=None) -> SuiteResult:
                    cpu=suite_cpu, cases=cases)
 
 
+_THREAD_BUDGET_VARS = (
+    'OMP_NUM_THREADS',
+    'OPENBLAS_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'VECLIB_MAXIMUM_THREADS',
+    'NUMEXPR_NUM_THREADS',
+)
+
+
+def _suite_env(jobs: int, base_env: dict[str, str] | None = None,
+               cpu_count: int | None = None) -> dict[str, str]:
+    """Build the subprocess env for a suite run, budgeting OpenMP/BLAS threads.
+
+    When ``jobs > 1`` test processes run concurrently, leaving the thread-count
+    variables unset lets every process spawn one thread per core, so
+    ``jobs * nproc`` threads spin-wait on each other (libgomp barrier
+    livelock) and cases time out.  Unset variables default to
+    ``max(1, cpu_count // jobs)``; a variable the caller already set is kept.
+    """
+    proc_env = dict(os.environ if base_env is None else base_env)
+    n_jobs = max(1, int(jobs or 1))
+    if n_jobs > 1:
+        cpus = max(1, int(cpu_count if cpu_count is not None
+                          else (os.cpu_count() or 1)))
+        per_job = str(max(1, cpus // n_jobs))
+        for var in _THREAD_BUDGET_VARS:
+            proc_env.setdefault(var, per_job)
+    return proc_env
+
+
 def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
     """Hand the whole set to the build system's runner in one invocation.
 
@@ -1117,7 +1147,7 @@ def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
     started = time.monotonic()
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     proc = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True,
-                          errors='replace',
+                          errors='replace', env=_suite_env(env.jobs),
                           timeout=max(plan.run.case_timeout_s * max(len(cases), 1),
                                       60))
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
