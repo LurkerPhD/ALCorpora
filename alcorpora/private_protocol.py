@@ -66,6 +66,22 @@ from alcorpora.tree_anchor import (TREE, CORPUS,  # noqa: F401
 #: a build that is subtly not what the file describes.
 PROTOCOL_VERSION = 1
 
+_ABI_SHARD_SEG_RE = re.compile(r'/_abi_i\d+_r\d+(?=/)')
+
+
+def _same_unit_source(a: str, b: str, lang: str) -> bool:
+    """Return True when two entries derive from the same source path.
+
+    For transpiled C++ dual-ABI builds, ``_abi_i<iw>_r<rw>`` isolates each
+    precision variant of one Fortran source under separate directories while
+    preserving the shared stem.
+    """
+    if a == b:
+        return True
+    if lang == 'cpp':
+        return _ABI_SHARD_SEG_RE.sub('', a) == _ABI_SHARD_SEG_RE.sub('', b)
+    return False
+
 #: The key that marked, in the protocol's EARLIER array shape, the one element
 #: carrying the sections.  It is still how that shape is told apart from a
 #: plain compile database, which is why the name survives: an array whose
@@ -727,7 +743,7 @@ class Protocol:
                         f'compilation[{i}]: stem {e.stem!r} appears twice as '
                         f'{key[1] or "?"} into ONE object ({e.output}) — the '
                         f'same unit is recorded twice')
-                elif source != e.file:
+                elif not _same_unit_source(source, e.file, key[1]):
                     bad.append(
                         f'compilation[{i}]: stem {e.stem!r} appears twice as '
                         f'{key[1] or "?"} — {source!r} and {e.file!r} are two '
