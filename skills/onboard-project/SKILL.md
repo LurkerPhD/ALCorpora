@@ -294,6 +294,13 @@ python3 bench.py admit  <benchmark dir> --…   # §B on the project AND the rep
 A pass on the project alone is not the proof: the plan must also be green on the
 build the PROTOCOL produces, or the two artifacts disagree.
 
+Cross-check **original registered tests**, **replay `CTestTestfile.cmake`
+registrations**, and **actual executed test IDs (`LastTest.log`)** — especially
+when two sub-projects register the same raw name with different commands (e.g.
+`multicharge-tester model` vs `dftd4-tester model`). Both must be registered
+and executed under unique IDs (via `alcorpora.test_ids.assign_registered_test_ids`),
+never silently deduplicated or assumed passed from a summary count alone.
+
 ### V4. If a golden comparison differs, stabilize it by MEASUREMENT
 
 **This applies only when the check COMPARES two texts against a golden** —

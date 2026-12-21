@@ -687,15 +687,20 @@ def _discover_registered(spec, env: Env, plan) -> list[Case]:
     commands, which is what ``run.kind == 'suite'`` hands to the build
     system's runner.
     """
+    from alcorpora.test_ids import assign_registered_test_ids
+
     tests = env.protocol_tests or []
+    assigned_ids = assign_registered_test_ids(tests)
     exclude_raw = spec.get('exclude_pattern') or ''
     exclude_pat = re.compile(exclude_raw) if exclude_raw else None
     out: list[Case] = []
-    for i, t in enumerate(tests):
-        name = t.get('name', f'case{i}')
-        if exclude_pat is not None and exclude_pat.search(name):
+    for i, (t, cid) in enumerate(zip(tests, assigned_ids)):
+        raw_name = str(t.get('name') or f'case{i}')
+        if exclude_pat is not None and (
+            exclude_pat.search(raw_name) or exclude_pat.search(cid)
+        ):
             continue
-        out.append(_make_case(name, Path(), env, plan))
+        out.append(_make_case(cid, Path(), env, plan))
     return out
 
 
@@ -1172,6 +1177,14 @@ def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
 _SUITE_FAIL_RE = re.compile(
     r'^\s*\d+\s*-\s*(\S+)\s*\((?!Skipped|Passed)[^)]+\)', re.M)
 _SUITE_FAILED_RE = re.compile(r'^\s*(?:Failed|Not Run)\s+(\S+)\s*$', re.M)
+_CTEST_RESULT_RE = re.compile(
+    r'^\s*\d+/\d+\s+Test\s+#\d+:\s+(\S+?)\s+\.+\s*(.*?)(?:\s+[\d.]+\s+sec)?\s*$',
+    re.M,
+)
+_CTEST_SUMMARY_RE = re.compile(
+    r'^\s*[\d.]+%\s+tests\s+passed,\s+(\d+)\s+tests\s+failed\s+out\s+of\s+(\d+)\s*$',
+    re.M,
+)
 
 
 def _parse_suite(plan, out: str, rc: int, elapsed: float,
@@ -1185,8 +1198,59 @@ def _parse_suite(plan, out: str, rc: int, elapsed: float,
         # how a suite whose tests were all "Not Run" read as passing.
         return [CaseResult(cid, 'crashed', elapsed, f'(suite exited {rc})')
                 for cid in declared]
+    per_test = _CTEST_RESULT_RE.findall(out)
+    summary_matches = _CTEST_SUMMARY_RE.findall(out)
+    summary_total = int(summary_matches[-1][1]) if summary_matches else None
+    if per_test:
+        executed: dict[str, list[str]] = {}
+        for tid, raw_status in per_test:
+            executed.setdefault(tid, []).append(raw_status.strip())
+        declared_set = set(declared)
+        results: list[CaseResult] = []
+        for cid in declared:
+            statuses = executed.get(cid)
+            if not statuses:
+                results.append(CaseResult(cid, 'diff', elapsed,
+                                          '(not executed by runner)'))
+            elif len(statuses) > 1:
+                results.append(CaseResult(
+                    cid, 'diff', elapsed,
+                    f'(duplicate execution x{len(statuses)} in runner output)'))
+            else:
+                st_text = statuses[0]
+                if st_text.startswith('Passed') or 'Skipped' in st_text:
+                    results.append(CaseResult(cid, 'pass', elapsed))
+                elif 'Timeout' in st_text:
+                    results.append(CaseResult(cid, 'timeout', elapsed,
+                                              f'(reported {st_text})'))
+                else:
+                    results.append(CaseResult(cid, 'diff', elapsed,
+                                              f'(reported {st_text})'))
+        for extra_id in executed:
+            if extra_id not in declared_set:
+                results.append(CaseResult(
+                    extra_id, 'diff', elapsed,
+                    '(unexpected test executed not in protocol)'))
+        if (
+            summary_total is not None
+            and summary_total != len(declared)
+            and all(r.verdict == 'pass' for r in results)
+        ):
+            results.append(CaseResult(
+                'suite', 'diff', elapsed,
+                f'(runner summary total={summary_total} != declared={len(declared)})'))
+        return results
+    if summary_matches:
+        return [
+            CaseResult(
+                cid, 'diff', elapsed,
+                f'(runner summary reported {summary_total} test(s) without '
+                f'per-test execution lines; expected {len(declared)})',
+            )
+            for cid in declared
+        ]
     failed = set(_SUITE_FAIL_RE.findall(out)) | set(_SUITE_FAILED_RE.findall(out))
-    results: list[CaseResult] = []
+    results = []
     for cid in declared:
         if cid in failed:
             results.append(CaseResult(cid, 'diff', elapsed,

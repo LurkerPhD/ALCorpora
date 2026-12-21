@@ -645,19 +645,20 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         for wd in sorted(wd_dirs):
             if _under_tree(wd.replace('\\', '/')):
                 lines.append(f'file(MAKE_DIRECTORY "{_cmake_string(wd)}")')
-        seen_names: set[str] = set()
-        for t in tests:
-            name = _cmake_string(str(t.get('name') or ''))
+        from alcorpora.test_ids import assign_registered_test_ids
+
+        assigned_ids = assign_registered_test_ids(tests)
+        first_id_by_raw: dict[str, str] = {}
+        for t, cid in zip(tests, assigned_ids):
+            raw_name = str(t.get('name') or '')
+            if raw_name and raw_name not in first_id_by_raw:
+                first_id_by_raw[raw_name] = cid
+        for t, raw_cid in zip(tests, assigned_ids):
+            raw_name = str(t.get('name') or '')
+            name = _cmake_string(raw_cid)
             command = [_test_path(c) for c in (t.get('command') or ())]
-            if not name or not command:
+            if not raw_name or not name or not command:
                 continue
-            if name in seen_names:
-                # `add_test` REFUSES a duplicate NAME.  A project can register
-                # one, and the capture can see a name twice; the FIRST is
-                # registered and the repeat skipped, because two tests of one
-                # name cannot coexist in a build.
-                continue
-            seen_names.add(name)
             lines.append(f'add_test(NAME "{name}" COMMAND '
                          + ' '.join(f'"{c}"' for c in command) + ')')
             props: list[str] = []
@@ -667,7 +668,8 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
                     f'WORKING_DIRECTORY "{_test_path(wd)}"')
             deps = t.get('depends') or []
             if deps:
-                joined = ';'.join(str(d) for d in deps)
+                mapped_deps = [first_id_by_raw.get(str(d), str(d)) for d in deps]
+                joined = ';'.join(mapped_deps)
                 props.append(f'DEPENDS "{joined}"')
             # Every OTHER property the registration declared, put back
             # verbatim (its paths already re-spelled against THIS tree — see
